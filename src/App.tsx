@@ -27,7 +27,7 @@ import { LoadingButton, Spinner } from "@/src/components/ui/Common";
 import { VerificationBanner } from "@/src/components/layout/VerificationBanner";
 import { StaticTimer } from "@/src/components/ui/StaticTimer";
 import { AuctionCard } from "@/src/components/auction/AuctionCard";
-import { HeroCarousel } from "@/src/components/auction/HeroCarousel";
+import { HomeHero } from "@/src/components/auction/HomeHero";
 import { HowItWorksView } from "@/src/components/pages/HowItWorksView";
 import { Header } from "@/src/components/layout/Header";
 import { TermsConsentBar } from "@/src/components/layout/TermsConsentBar";
@@ -5729,13 +5729,14 @@ const MainApp: React.FC = () => {
             selectedCategories.length === 0 &&
             !searchQuery &&
             selectedRegions.length === 0 && (
-              <HeroCarousel
+              <HomeHero
                 items={auctions}
+                language={language}
                 onSelectItem={(item) => {
                   navigateTo("detail", { selectedItem: item });
                 }}
-                t={t}
-                language={language}
+                onBrowse={() => auctionsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}
+                onHowItWorks={() => navigateTo("howItWorks")}
               />
             )}
           <div className="max-w-[1600px] mx-auto px-6 py-12">
@@ -5744,8 +5745,8 @@ const MainApp: React.FC = () => {
               className="flex flex-col md:flex-row md:items-center justify-between gap-8 mb-12 scroll-mt-32"
             >
               <div className="flex items-center gap-4 flex-wrap">
-                <div className="bg-[#FEBA4F] w-2.5 h-10 rounded-full shadow-lg"></div>
-                <h2 className="text-3xl font-black text-[#0A1128] uppercase tracking-tighter italic">
+                <div className="bg-[#FEBA4F] w-1.5 h-9 rounded-full"></div>
+                <h2 className="text-3xl md:text-4xl font-black text-[#0A1128] tracking-tight">
                   {activeView === "lastChance"
                     ? t("lastChanceTitle")
                     : selectedRegions.length > 0

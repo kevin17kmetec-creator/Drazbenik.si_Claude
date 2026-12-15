@@ -98,20 +98,20 @@ export const AuctionCard: React.FC<{
   const deliveryLabel = getDeliveryCardLabel(item);
 
   // Border logic
-  let borderClass = "border-transparent";
+  let borderClass = "border-stone-200/80";
   if (hasBid) {
     borderClass = isWinner ? "border-green-500 border-2 ring-2 ring-green-500/20" : "border-red-500 border-2 ring-2 ring-red-500/20";
   }
 
   return (
-    <div className={`bg-[#0A1128] rounded-2xl md:rounded-[2.5rem] overflow-hidden shadow-xl md:shadow-2xl hover:shadow-2xl md:hover:-translate-y-2 transition-all duration-300 group flex flex-col border relative ${borderClass}`}>
+    <div className={`bg-white rounded-2xl md:rounded-[2rem] overflow-hidden shadow-[0_2px_12px_rgba(60,40,10,0.06)] hover:shadow-[0_18px_40px_rgba(60,40,10,0.14)] md:hover:-translate-y-1.5 transition-all duration-300 group flex flex-col border relative ${borderClass}`}>
       <div className="relative aspect-[4/3] w-full overflow-hidden cursor-pointer group/image" onClick={onClick}>
         <img 
           src={signedImages[currentImageIndex] || item.images[currentImageIndex]} 
           alt={item.title[language] || item.title['SLO']} 
           loading="lazy" 
           referrerPolicy="no-referrer" 
-          className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-700 opacity-90 group-hover:opacity-100" 
+          className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-700 opacity-100" 
         />
         {(signedImages.length > 1 || item.images.length > 1) && (
           <>
@@ -129,7 +129,7 @@ export const AuctionCard: React.FC<{
             </button>
           </>
         )}
-        <div className="absolute top-2 left-2 md:top-4 md:left-4 bg-[#0A1128]/90 backdrop-blur-sm px-2 md:px-3.5 py-1 md:py-1.5 rounded-lg md:rounded-xl max-w-[70%] break-words leading-tight text-[8px] md:text-[9px] font-black uppercase tracking-widest text-white shadow-lg flex items-center gap-1.5 border border-white/10">
+        <div className="absolute top-2 left-2 md:top-4 md:left-4 bg-white/90 backdrop-blur-md px-2 md:px-3 py-1 md:py-1.5 rounded-full max-w-[70%] break-words leading-tight text-[9px] md:text-[10px] font-bold tracking-wide text-stone-700 shadow-sm flex items-center gap-1.5 border border-stone-200">
           <MapPin size={10} className="text-[#FEBA4F]" /> {item.location[language] || item.location['SLO']}
         </div>
 
@@ -138,7 +138,7 @@ export const AuctionCard: React.FC<{
           {!(item.status === 'completed' || (item as any).payment_status === 'paid' || new Date(item.endTime).getTime() <= Date.now()) && (
           <button 
             onClick={(e) => { e.stopPropagation(); onWatchToggle(); }}
-            className={`p-2 rounded-xl backdrop-blur-sm shadow-lg border transition-all ${isWatched ? 'bg-[#FEBA4F] border-[#FEBA4F] text-[#0A1128]' : 'bg-[#0A1128]/90 border-white/10 text-white hover:bg-white/10'}`}
+            className={`p-2 rounded-xl backdrop-blur-sm shadow-lg border transition-all ${isWatched ? 'bg-[#FEBA4F] border-[#FEBA4F] text-[#0A1128]' : 'bg-white/90 border-stone-200 text-stone-700 hover:bg-white'}`}
           >
             <Eye size={14} />
           </button>
@@ -157,32 +157,32 @@ export const AuctionCard: React.FC<{
         )}
       </div>
       <div className="p-3 sm:p-6 flex flex-col flex-1">
-        <h3 className="text-sm sm:text-lg font-black leading-tight text-white hover:text-[#FEBA4F] transition-colors line-clamp-2 cursor-pointer mb-2 md:mb-4" onClick={onClick}>{item.title[language] || item.title['SLO']}</h3>
+        <h3 className="text-sm sm:text-lg font-bold leading-snug text-stone-900 hover:text-amber-700 transition-colors line-clamp-2 cursor-pointer mb-2 md:mb-4" onClick={onClick}>{item.title[language] || item.title['SLO']}</h3>
 
         <div className="flex items-center gap-2 md:gap-3 mb-2 md:mb-4">
-          <div className="bg-white/5 p-1.5 md:p-2 rounded-lg text-[#FEBA4F] border border-white/10"><Clock size={14} /></div>
-          <div className="text-[10px] font-black uppercase tracking-widest text-white">
-            <span className="text-slate-400 block">{t('timeLeft')}</span>
-            <span className="text-[#FEBA4F] tabular-nums text-xs md:text-sm">{timeLeftStr}</span>
+          <div className="bg-amber-50 p-1.5 md:p-2 rounded-lg text-amber-600 border border-amber-100"><Clock size={14} /></div>
+          <div className="text-[10px] font-bold uppercase tracking-widest text-stone-900">
+            <span className="text-stone-400 block">{t('timeLeft')}</span>
+            <span className="text-stone-900 tabular-nums text-xs md:text-sm">{timeLeftStr}</span>
           </div>
         </div>
-        <div className="mt-auto pt-3 md:pt-6 border-t border-white/10">
+        <div className="mt-auto pt-3 md:pt-5 border-t border-stone-100">
           <div className="flex justify-between items-end mb-2 md:mb-3">
             <div>
-              <p className="text-[10px] font-black uppercase tracking-widest text-slate-400 mb-1">{t('currentBid')}</p>
-              <p className="text-lg md:text-xl font-black text-[#FEBA4F]">€{item.currentBid.toLocaleString('sl-SI')}</p>
+              <p className="text-[10px] font-bold uppercase tracking-widest text-stone-400 mb-1">{t('currentBid')}</p>
+              <p className="text-xl md:text-2xl font-black text-stone-900 tabular-nums">€{item.currentBid.toLocaleString('sl-SI')}</p>
               {isWinner && (myMax || 0) > item.currentBid && (
-                  <p className="text-[9px] font-black uppercase tracking-widest text-green-400 mt-1">Moja max: €{Number(myMax).toLocaleString('sl-SI')}</p>
+                  <p className="text-[9px] font-black uppercase tracking-widest text-green-600 mt-1">Moja max: €{Number(myMax).toLocaleString('sl-SI')}</p>
               )}
             </div>
             <div className="text-right">
-              <p className="text-[10px] font-black uppercase tracking-widest text-slate-400 mb-1">{t('bidCount')}</p>
-              <p className="text-sm font-black text-[#FEBA4F]">{item.bidCount}</p>
+              <p className="text-[10px] font-bold uppercase tracking-widest text-stone-400 mb-1">{t('bidCount')}</p>
+              <p className="text-sm font-black text-stone-900">{item.bidCount}</p>
             </div>
           </div>
           {/* Deutscher Kommentar: Uebergabeart eindeutig zeigen - beides, nur Versand oder nur Abholung */}
           {deliveryLabel && (
-            <div className={`mb-3 md:mb-4 flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[10px] md:text-[11px] font-bold leading-tight ${deliveryLabel.kind === 'both' ? 'bg-[#FEBA4F]/10 border-[#FEBA4F]/30 text-[#FEBA4F]' : 'bg-white/5 border-white/10 text-slate-300'}`}>
+            <div className={`mb-3 md:mb-4 flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[10px] md:text-[11px] font-bold leading-tight ${deliveryLabel.kind === 'both' ? 'bg-amber-50 border-amber-200 text-amber-800' : 'bg-stone-50 border-stone-200 text-stone-600'}`}>
               {deliveryLabel.kind === 'both' ? (
                 <><MapPin size={12} className="shrink-0" /><Truck size={12} className="shrink-0" /></>
               ) : deliveryLabel.kind === 'shipping' ? (
@@ -196,23 +196,23 @@ export const AuctionCard: React.FC<{
           {isSeller && sellerFooter ? (
             <div onClick={(e) => e.stopPropagation()}>{sellerFooter}</div>
           ) : isSeller ? (
-            <div className="h-12 w-full bg-white/5 border border-white/10 rounded-2xl flex items-center justify-center gap-2 text-slate-400 font-black text-[10px] uppercase tracking-widest cursor-default select-none">
+            <div className="h-12 w-full bg-stone-50 border border-stone-200 rounded-2xl flex items-center justify-center gap-2 text-stone-500 font-black text-[10px] uppercase tracking-widest cursor-default select-none">
               <ShieldCheck size={14} className="text-[#FEBA4F]" /> Vaša dražba
             </div>
           ) : (
             <div className="flex flex-col md:flex-row items-stretch md:items-center gap-2 md:gap-4 w-full relative">
-               <div className="flex items-center bg-white/5 rounded-2xl border border-white/10 p-1 md:flex-[5]">
-                  <button onClick={(e) => { e.stopPropagation(); handleAdjustBid('down'); }} className="w-8 h-10 flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10 rounded-xl transition-all flex-shrink-0"><Minus size={14}/></button>
+               <div className="flex items-center bg-stone-50 rounded-2xl border border-stone-200 p-1 md:flex-[5]">
+                  <button onClick={(e) => { e.stopPropagation(); handleAdjustBid('down'); }} className="w-8 h-10 flex items-center justify-center text-stone-400 hover:text-stone-900 hover:bg-stone-200/60 rounded-xl transition-all flex-shrink-0"><Minus size={14}/></button>
                   <div className="flex-1 flex items-center justify-center px-1">
-                      <span className="text-[#FEBA4F] font-black text-lg mr-1">€</span>
-                      <input type="text" value={bidValue} readOnly className="w-full bg-transparent text-center text-white font-black text-lg outline-none tabular-nums" />
+                      <span className="text-stone-400 font-black text-lg mr-1">€</span>
+                      <input type="text" value={bidValue} readOnly className="w-full bg-transparent text-center text-stone-900 font-black text-lg outline-none tabular-nums" />
                   </div>
-                  <button onClick={(e) => { e.stopPropagation(); handleAdjustBid('up'); }} className="w-8 h-10 flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10 rounded-xl transition-all flex-shrink-0"><Plus size={14}/></button>
+                  <button onClick={(e) => { e.stopPropagation(); handleAdjustBid('up'); }} className="w-8 h-10 flex items-center justify-center text-stone-400 hover:text-stone-900 hover:bg-stone-200/60 rounded-xl transition-all flex-shrink-0"><Plus size={14}/></button>
                </div>
                <button 
                   onClick={handleBidClick} 
                   disabled={isBidding} 
-                  className={`h-10 md:h-12 md:flex-[4] px-2 py-1.5 leading-tight text-center rounded-2xl font-black text-[10px] uppercase tracking-widest transition-all shadow-lg flex items-center justify-center gap-2 ${isVerified && onBidSubmit ? 'bg-[#FEBA4F] text-[#0A1128] hover:bg-white' : 'bg-slate-800 text-slate-500'} ${isBidding ? 'opacity-75 cursor-not-allowed' : ''}`}
+                  className={`h-10 md:h-12 md:flex-[4] px-2 py-1.5 leading-tight text-center rounded-2xl font-black text-[10px] uppercase tracking-widest transition-all shadow-lg flex items-center justify-center gap-2 ${isVerified && onBidSubmit ? 'bg-[#0A1128] text-white hover:bg-[#FEBA4F] hover:text-[#0A1128]' : 'bg-stone-200 text-stone-500'} ${isBidding ? 'opacity-75 cursor-not-allowed' : ''}`}
                >
                   {isBidding ? (
                       <div className="w-4 h-4 border-2 border-[#0A1128]/30 border-t-[#0A1128] rounded-full animate-spin" />
