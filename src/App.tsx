@@ -28,6 +28,9 @@ import { VerificationBanner } from "@/src/components/layout/VerificationBanner";
 import { StaticTimer } from "@/src/components/ui/StaticTimer";
 import { AuctionCard } from "@/src/components/auction/AuctionCard";
 import { HomeHero } from "@/src/components/auction/HomeHero";
+import { HeroCarousel } from "@/src/components/auction/HeroCarousel";
+import { useIsModern } from "./lib/lookMode";
+import { LookSwitch } from "@/src/components/ui/LookSwitch";
 import { CategoryTiles, EndingSoonRail, HowStrip, SellerBand } from "@/src/components/auction/HomeSections";
 import { HowItWorksView } from "@/src/components/pages/HowItWorksView";
 import { Header } from "@/src/components/layout/Header";
@@ -2757,6 +2760,7 @@ const MainApp: React.FC = () => {
 
   // Ref for the "Aktualne dražbe" section
   const auctionsSectionRef = useRef<HTMLDivElement>(null);
+  const isModern = useIsModern();
 
   useEffect(() => {
     const T = (sl: string) => translateText(sl, language);
@@ -5746,6 +5750,7 @@ const MainApp: React.FC = () => {
             selectedCategories.length === 0 &&
             !searchQuery &&
             selectedRegions.length === 0 && (
+              isModern ? (
               <>
               <HomeHero
                 items={auctions}
@@ -5772,6 +5777,16 @@ const MainApp: React.FC = () => {
                 onAll={() => navigateTo("lastChance")}
               />
               </>
+              ) : (
+                <HeroCarousel
+                  items={auctions}
+                  onSelectItem={(item) => {
+                    navigateTo("detail", { selectedItem: item });
+                  }}
+                  t={t}
+                  language={language}
+                />
+              )
             )}
           <div className="max-w-[1600px] mx-auto px-6 py-12">
             <div
@@ -5779,8 +5794,8 @@ const MainApp: React.FC = () => {
               className="flex flex-col md:flex-row md:items-center justify-between gap-8 mb-12 scroll-mt-32"
             >
               <div className="flex items-center gap-4 flex-wrap">
-                <div className="bg-[#FEBA4F] w-1.5 h-9 rounded-full"></div>
-                <h2 className="text-3xl md:text-4xl font-black text-[#0A1128] tracking-tight">
+                <div className={isModern ? "bg-[#FEBA4F] w-1.5 h-9 rounded-full" : "bg-[#FEBA4F] w-2.5 h-10 rounded-full shadow-lg"}></div>
+                <h2 className={isModern ? "text-3xl md:text-4xl font-black text-[#0A1128] tracking-tight" : "text-3xl font-black text-[#0A1128] uppercase tracking-tighter italic"}>
                   {activeView === "lastChance"
                     ? t("lastChanceTitle")
                     : selectedRegions.length > 0
@@ -6059,7 +6074,7 @@ const MainApp: React.FC = () => {
               </div>
             </div>
           </div>
-          {activeView === "grid" &&
+          {isModern && activeView === "grid" &&
             selectedCategories.length === 0 &&
             !searchQuery &&
             selectedRegions.length === 0 && (
@@ -6627,7 +6642,7 @@ const MainApp: React.FC = () => {
 
   return (
     <ChatProvider userId={userData?.id || ""} auctions={auctions} appWakeupTrigger={appWakeupTrigger}>
-      <div className="min-h-screen flex flex-col warm-bg font-sans selection:bg-[#FEBA4F] selection:text-[#0A1128] overflow-x-hidden">
+      <div className={`min-h-screen flex flex-col ${isModern ? "warm-bg" : "bg-[#f3f4f6]"} font-sans selection:bg-[#FEBA4F] selection:text-[#0A1128] overflow-x-hidden`}>
         <DialogHost />
         <Toaster
           position="top-center"
@@ -6786,6 +6801,7 @@ const MainApp: React.FC = () => {
           }
           userData={userData}
         />
+        <LookSwitch />
         {isDemoMode() && isLoggedIn && (
           <div className="fixed bottom-4 left-4 z-[900] rounded-full bg-[#0A1128] text-[#FEBA4F] border border-[#FEBA4F]/50 px-4 py-2 text-[11px] font-black uppercase tracking-widest shadow-xl pointer-events-none">Demo način (brez povezave z bazo)</div>
         )}
