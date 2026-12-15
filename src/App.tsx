@@ -157,6 +157,7 @@ import { collection, onSnapshot, setDoc, doc, getDocs, getDoc, updateDoc, addDoc
 import { db, auth, storage, safeSignOut, cleanupAllListeners, registerSnapshotListener, isRegisteringAuth } from "./lib/firebase";
 import { onAuthStateChanged, updatePassword, signOut } from "firebase/auth";
 import { isDemoMode, enableDemoMode, disableDemoMode, DEMO_AUTH_USER, DEMO_PROFILE } from "./lib/demoMode";
+import { DEMO_AUCTIONS } from "./lib/demoAuctions";
 import { logoutStripeConnect } from "./lib/stripeConnect";
 
 
@@ -1087,6 +1088,8 @@ const MainApp: React.FC = () => {
     rawAuctions.forEach((item) => {
       if (item && item.id) combinedMap.set(item.id, item);
     });
+    // Deutscher Kommentar: Im Demo-Modus zusaetzlich fiktive Auktionen anzeigen (nur Vorschau, nichts wird gespeichert)
+    if (isDemoMode()) DEMO_AUCTIONS.forEach((d) => combinedMap.set(d.id, d));
     const combinedList = Array.from(combinedMap.values());
 
     return combinedList.map((d: any) => {
