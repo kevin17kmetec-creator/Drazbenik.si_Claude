@@ -247,7 +247,7 @@ export const Header: React.FC<{
         <div className="max-w-[1600px] mx-auto px-6 h-8 flex items-center justify-center gap-8 text-[11px] font-bold tracking-wide">
           <span className="flex items-center gap-1.5"><Lock size={12} /> {language === 'EN' ? 'Money held safely until you confirm receipt' : language === 'DE' ? 'Geld sicher verwahrt bis zur Erhaltsbestätigung' : 'Denar varno shranjen do potrditve prejema'}</span>
           <span className="hidden lg:flex items-center gap-1.5"><ShieldCheck size={12} /> {language === 'EN' ? 'Verified bidders' : language === 'DE' ? 'Geprüfte Bieter' : 'Preverjeni ponudniki'}</span>
-          <span className="hidden lg:flex items-center gap-1.5"><CreditCard size={12} /> {language === 'EN' ? 'Secure payments via Stripe' : language === 'DE' ? 'Sichere Zahlung über Stripe' : 'Varna plačila prek Stripe'}</span>
+          <span className="hidden lg:flex items-center gap-1.5"><CreditCard size={12} /> {language === 'EN' ? 'Secure payments' : language === 'DE' ? 'Sichere Zahlungen' : 'Varna plačila'}</span>
         </div>
       </div>
 

@@ -29,7 +29,7 @@ const T = {
   t1d: { SLO: 'Prodajalec ga prejme šele po vašem potrdilu.', EN: 'The seller is paid only after you confirm.', DE: 'Der Verkäufer erhält es erst nach Ihrer Bestätigung.' } as L3,
   t2: { SLO: 'Preverjeni uporabniki', EN: 'Verified users', DE: 'Geprüfte Nutzer' } as L3,
   t2d: { SLO: 'Ponujajo lahko samo preverjeni računi.', EN: 'Only verified accounts can bid.', DE: 'Nur geprüfte Konten dürfen bieten.' } as L3,
-  t3: { SLO: 'Plačila prek Stripe', EN: 'Payments via Stripe', DE: 'Zahlung über Stripe' } as L3,
+  t3: { SLO: 'Varna plačila', EN: 'Secure payments', DE: 'Sichere Zahlungen' } as L3,
   t3d: { SLO: 'Kartice obdeluje varen mednarodni ponudnik.', EN: 'Cards are processed by a secure global provider.', DE: 'Karten verarbeitet ein sicherer internationaler Anbieter.' } as L3,
   t4: { SLO: 'Spore rešuje ekipa', EN: 'Disputes handled by us', DE: 'Streitfälle durch uns' } as L3,
   t4d: { SLO: 'Če gre kaj narobe, ste zaščiteni.', EN: 'If anything goes wrong, you are protected.', DE: 'Geht etwas schief, sind Sie geschützt.' } as L3,

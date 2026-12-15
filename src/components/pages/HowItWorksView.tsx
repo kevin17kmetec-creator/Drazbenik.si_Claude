@@ -105,7 +105,7 @@ const POINTS: L3[][] = [
   [
     { SLO: "Registrirajte se z e-pošto in geslom ter potrdite povezavo v prejetem sporočilu.", EN: "Register with your email and a password and confirm the link in the message you receive.", DE: "Mit E-Mail und Passwort registrieren und den Link in der erhaltenen Nachricht bestätigen." },
     { SLO: "Izpolnite profil: ime, naslov, datum rojstva in telefonsko številko.", EN: "Complete your profile: name, address, date of birth and phone number.", DE: "Profil ausfüllen: Name, Adresse, Geburtsdatum und Telefonnummer." },
-    { SLO: "Po tem lahko oddajate ponudbe. Za objavo dražb uredite še izplačila pri plačilnem partnerju Stripe.", EN: "After that you can bid. To publish auctions, also set up payouts with the payment partner Stripe.", DE: "Danach können Sie bieten. Für das Einstellen von Auktionen richten Sie zusätzlich die Auszahlungen beim Zahlungspartner Stripe ein." },
+    { SLO: "Po tem lahko oddajate ponudbe. Za objavo dražb uredite še izplačila pri našem plačilnem partnerju.", EN: "After that you can bid. To publish auctions, also set up payouts with the payment partner.", DE: "Danach können Sie bieten. Für das Einstellen von Auktionen richten Sie zusätzlich die Auszahlungen beim Zahlungspartner ein." },
   ],
   [
     { SLO: "Dodajte fotografije, naslov in podroben opis z vsemi znanimi napakami predmeta.", EN: "Add photos, a title and a detailed description including all known defects.", DE: "Fotos, Titel und eine ausführliche Beschreibung mit allen bekannten Mängeln hinzufügen." },
@@ -278,9 +278,9 @@ const FAQ: { q: L3; a: L3 }[] = [
   {
     q: { SLO: "Kako lahko plačam?", EN: "How can I pay?", DE: "Wie kann ich zahlen?" },
     a: {
-      SLO: "S kartico do skupnega zneska 500 € ali z bančnim nakazilom. Nad 500 € je mogoče plačati samo z bančnim nakazilom. Plačila obdeluje plačilni partner Stripe.",
-      EN: "By card up to a total of EUR 500, or by bank transfer. Above EUR 500 only bank transfer is possible. Payments are processed by our payment partner Stripe.",
-      DE: "Per Karte bis zu einem Gesamtbetrag von 500 € oder per Banküberweisung. Über 500 € ist nur Überweisung möglich. Zahlungen verarbeitet unser Zahlungspartner Stripe.",
+      SLO: "S kartico do skupnega zneska 500 € ali z bančnim nakazilom. Nad 500 € je mogoče plačati samo z bančnim nakazilom. Plačila obdeluje plačilni partner.",
+      EN: "By card up to a total of EUR 500, or by bank transfer. Above EUR 500 only bank transfer is possible. Payments are processed by our payment partner.",
+      DE: "Per Karte bis zu einem Gesamtbetrag von 500 € oder per Banküberweisung. Über 500 € ist nur Überweisung möglich. Zahlungen verarbeitet unser Zahlungspartner.",
     },
   },
   {

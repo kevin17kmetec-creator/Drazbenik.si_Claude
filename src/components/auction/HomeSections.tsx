@@ -125,7 +125,7 @@ export const HowStrip: React.FC<{ language: string; onMore: () => void }> = ({ l
 
 export const SellerBand: React.FC<{ language: string; onCreate: () => void }> = ({ language, onCreate }) => {
   const h: L3 = { SLO: 'Imate nekaj za prodati?', EN: 'Have something to sell?', DE: 'Etwas zu verkaufen?' };
-  const p: L3 = { SLO: 'Objavite dražbo v nekaj minutah. Plačilo prejmete varno prek Stripe, ko kupec potrdi prejem.', EN: 'List an auction in minutes. Get paid safely via Stripe once the buyer confirms receipt.', DE: 'Auktion in wenigen Minuten einstellen. Sichere Auszahlung über Stripe nach Bestätigung des Käufers.' };
+  const p: L3 = { SLO: 'Objavite dražbo v nekaj minutah. Plačilo prejmete varno, ko kupec potrdi prejem.', EN: 'List an auction in minutes. Get paid safely once the buyer confirms receipt.', DE: 'Auktion in wenigen Minuten einstellen. Sichere Auszahlung nach Bestätigung des Käufers.' };
   const b: L3 = { SLO: 'Objavi dražbo', EN: 'Create auction', DE: 'Auktion erstellen' };
   return (
     <section className="max-w-[1400px] mx-auto px-6 py-14">
