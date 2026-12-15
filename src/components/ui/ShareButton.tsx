@@ -28,52 +28,37 @@ const BrandGlyph: React.FC<{ id: ShareTarget['id'] }> = ({ id }) => {
   }
 };
 
-// Deutscher Kommentar: Teilen-Knopf; auf Mobilgeraeten oeffnet er das System-Teilen-Menue, sonst ein Menue mit Chat-/Social-Zielen und Link kopieren
-export const ShareButton: React.FC<{
-  item: AuctionItem;
+// Deutscher Kommentar: Wiederverwendbares Teilen-Menue (Auktionen, Einladungslink ...): Ziele wie WhatsApp, Messenger, Facebook, Instagram und unten "Link kopieren"
+export const ShareMenu: React.FC<{
+  open: boolean;
+  onClose: () => void;
+  url: string;
+  title: string;
+  text: string;
   language: string;
-  t: any;
-  variant?: 'icon' | 'tile';
-  className?: string;
-}> = ({ item, language, t, variant = 'icon', className = '' }) => {
-  const [open, setOpen] = useState(false);
+  t?: any;
+}> = ({ open, onClose, url, title, text, language, t: tProp }) => {
   const [copied, setCopied] = useState(false);
+  // Deutscher Kommentar: Uebersetzungsfunktion ist optional (z. B. beim Einladungslink) - ohne sie greifen die eingebauten Texte
+  const t = (key: string): string => (typeof tProp === 'function' ? tProp(key) : '') || '';
+  const tr = (key: string, de: string, en: string, sl: string) => t(key) || (language === 'DE' ? de : language === 'EN' ? en : sl);
+  const label = tr('share', 'Teilen', 'Share', 'Deli');
   const isTouchDevice = typeof window !== 'undefined' && !!window.matchMedia?.('(pointer: coarse)').matches;
-
-  const label = t('share') || (language === 'DE' ? 'Teilen' : language === 'EN' ? 'Share' : 'Deli');
-  const url = buildAuctionShareUrl(item.id, language);
-  const { title, text } = buildAuctionShareText(item, language);
-
   const doCopy = async () => {
     const ok = await copyToClipboard(url);
     if (ok) {
       setCopied(true);
-      toast.success(t('linkCopied') || (language === 'DE' ? 'Link kopiert' : language === 'EN' ? 'Link copied' : 'Povezava kopirana'));
+      toast.success(tr('linkCopied', 'Link kopiert', 'Link copied', 'Povezava kopirana'));
       setTimeout(() => setCopied(false), 2000);
     } else {
-      toast.error(t('linkCopyFailed') || (language === 'DE' ? 'Kopieren nicht möglich' : language === 'EN' ? 'Could not copy' : 'Kopiranje ni uspelo'));
+      toast.error(tr('linkCopyFailed', 'Kopieren nicht möglich', 'Could not copy', 'Kopiranje ni uspelo'));
     }
   };
-
-  const handleClick = async (e: React.MouseEvent) => {
-    e.stopPropagation();
-    // Natives Teilen nur auf Touch-Geraeten; am Desktop ist das eigene Menue uebersichtlicher
-    const isTouch = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches;
-    if (isTouch && typeof navigator !== 'undefined' && typeof (navigator as any).share === 'function') {
-      try {
-        await (navigator as any).share({ title, text, url });
-        return;
-      } catch (err: any) {
-        if (err?.name === 'AbortError') return;
-      }
-    }
-    setOpen(true);
-  };
-
-  const menu = open ? createPortal(
+  if (!open) return null;
+  return createPortal(
     <div
       className="fixed inset-0 z-[300] flex items-end sm:items-center justify-center bg-[#0A1128]/70 backdrop-blur-sm p-4"
-      onClick={(e) => { e.stopPropagation(); setOpen(false); }}
+      onClick={(e) => { e.stopPropagation(); onClose(); }}
       role="dialog"
       aria-modal="true"
       aria-label={label}
@@ -84,7 +69,7 @@ export const ShareButton: React.FC<{
             <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">{label}</p>
             <p className="text-sm font-black text-[#0A1128] line-clamp-2">{title}</p>
           </div>
-          <button onClick={() => setOpen(false)} className="p-2 rounded-xl bg-slate-100 text-slate-500 hover:bg-slate-200 shrink-0" aria-label="Close">
+          <button onClick={() => onClose()} className="p-2 rounded-xl bg-slate-100 text-slate-500 hover:bg-slate-200 shrink-0" aria-label="Close">
             <X size={16} />
           </button>
         </div>
@@ -93,15 +78,15 @@ export const ShareButton: React.FC<{
             <a
               key={tg.id}
               href={tg.href}
-              target={tg.id === 'email' || tg.id === 'viber' || tg.id === 'messenger' ? '_self' : '_blank'}
+              target={tg.kind === 'link' && (tg.id === 'email' || tg.id === 'viber' || tg.id === 'messenger') ? '_self' : '_blank'}
               rel="noopener noreferrer"
               onClick={async (e) => {
-                // Instagram: Link kopieren, damit er in Story/Nachricht eingefuegt werden kann
+                // Ziele ohne Web-Teilen-Link (Instagram, Messenger am Desktop): Link kopieren, dann dort einfuegen
                 if (tg.kind === 'copy') {
                   await copyToClipboard(url);
-                  toast.success(language === 'DE' ? 'Link kopiert – in Instagram einfügen' : language === 'EN' ? 'Link copied – paste it in Instagram' : 'Povezava kopirana – prilepite jo v Instagram');
+                  toast.success(language === 'DE' ? `Link kopiert – in ${tg.label} einfügen` : language === 'EN' ? `Link copied – paste it in ${tg.label}` : `Povezava kopirana – prilepite jo v ${tg.label}`);
                 }
-                setOpen(false);
+                onClose();
               }}
               className="flex flex-col items-center gap-1.5 py-3 rounded-2xl bg-slate-50 hover:bg-slate-100 border border-slate-200 transition-colors"
             >
@@ -125,7 +110,37 @@ export const ShareButton: React.FC<{
       </div>
     </div>,
     document.body
-  ) : null;
+  );
+};
+
+// Deutscher Kommentar: Teilen-Knopf; auf Mobilgeraeten oeffnet er das System-Teilen-Menue, sonst ein Menue mit Chat-/Social-Zielen und Link kopieren
+export const ShareButton: React.FC<{
+  item: AuctionItem;
+  language: string;
+  t: any;
+  variant?: 'icon' | 'tile';
+  className?: string;
+}> = ({ item, language, t, variant = 'icon', className = '' }) => {
+  const [open, setOpen] = useState(false);
+
+  const label = t('share') || (language === 'DE' ? 'Teilen' : language === 'EN' ? 'Share' : 'Deli');
+  const url = buildAuctionShareUrl(item.id, language);
+  const { title, text } = buildAuctionShareText(item, language);
+
+  const handleClick = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    // Natives Teilen nur auf Touch-Geraeten; am Desktop ist das eigene Menue uebersichtlicher
+    const isTouch = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches;
+    if (isTouch && typeof navigator !== 'undefined' && typeof (navigator as any).share === 'function') {
+      try {
+        await (navigator as any).share({ title, text, url });
+        return;
+      } catch (err: any) {
+        if (err?.name === 'AbortError') return;
+      }
+    }
+    setOpen(true);
+  };
 
   return (
     <>
@@ -143,12 +158,12 @@ export const ShareButton: React.FC<{
           onClick={handleClick}
           aria-label={label}
           title={label}
-          className={`w-9 h-9 flex items-center justify-center rounded-full shadow bg-white/95 text-[#0A1128] hover:bg-white transition-colors ${className}`}
+          className={`p-2 rounded-xl backdrop-blur-sm shadow-lg border bg-[#0A1128]/90 border-white/10 text-white hover:bg-white/10 transition-all ${className}`}
         >
           <Share2 size={14} />
         </button>
       )}
-      {menu}
+      <ShareMenu open={open} onClose={() => setOpen(false)} url={url} title={title} text={text} language={language} t={t} />
     </>
   );
 };

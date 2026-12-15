@@ -1,6 +1,8 @@
 import { normalizeImageFile } from '../../lib/imageConvert';
+import { DisputeStatusBanner } from './DisputeStatusBanner';
+import { refreshDisputeStates } from '../../lib/disputeStates';
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Clock, Truck, UserCheck, CreditCard, AlertCircle } from 'lucide-react';
+import { CheckCircle2, Clock, Truck, UserCheck, CreditCard, AlertCircle, AlertTriangle } from 'lucide-react';
 import { getAuthHeaders } from '../../lib/authFetch';
 import { Portal } from '../ui/Portal';
 import { toast } from 'sonner';
@@ -38,7 +40,7 @@ export const PaymentTimeline: React.FC<{ auctionId: string }> = ({ auctionId }) 
   const [modal, setModal] = useState<null | 'buyer' | 'seller'>(null);
   const [text, setText] = useState('');
   const [difference, setDifference] = useState('');
-  const [kind, setKind] = useState<'not_received' | 'other'>('not_received');
+  const [kind, setKind] = useState<'not_received' | 'other' | 'damaged'>('not_received');
   const [busy, setBusy] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   // Deutscher Kommentar: Fotos als Nachweis der Aufgabe (nur Verkaeufer), bereits verkleinert
@@ -73,6 +75,23 @@ export const PaymentTimeline: React.FC<{ auctionId: string }> = ({ auctionId }) 
         if (!res.ok) throw new Error('Napaka pri nalaganju statusa.');
         const json = await res.json();
         setData(json);
+        // Deutscher Kommentar: Direkt von der Karte "Pošiljka ni prispela?" geoeffnet - Meldeformular sofort zeigen, wenn die Wartezeit vorbei ist
+        try {
+          if (sessionStorage.getItem('timeline_open_proof') === String(auctionId)) {
+            sessionStorage.removeItem('timeline_open_proof');
+            if (json.role === 'seller' && json.status === 'DISPUTED' && json.dispute_kind === 'not_received' && !json.seller_proof_at) {
+              setText(''); setPhotos([]); setModal('seller');
+            }
+          }
+          if (sessionStorage.getItem('timeline_open_dispute') === String(auctionId)) {
+            sessionStorage.removeItem('timeline_open_dispute');
+            const allowed = !json.not_received_allowed_from || new Date(json.not_received_allowed_from) <= new Date();
+            if (json.role === 'buyer' && json.status === 'SHIPPED' && allowed) {
+              setKind('not_received'); setText(''); setDifference(''); setPhotos([]); setModal('buyer');
+            }
+          }
+        } catch (e) {}
+        refreshDisputeStates();
       } catch (err: any) {
         setError(err.message);
       } finally {
@@ -91,7 +110,7 @@ export const PaymentTimeline: React.FC<{ auctionId: string }> = ({ auctionId }) 
       toast.error('Vnesite vsaj 10 znakov.');
       return;
     }
-    if (modal === 'buyer' && kind === 'other') {
+    if (modal === 'buyer' && kind !== 'not_received') {
       if (difference.trim().length < 10) { toast.error('Opišite, v čem se predmet razlikuje od oglasa (vsaj 10 znakov).'); return; }
       if (photos.length < 1) { toast.error('Priložite vsaj eno fotografijo kot dokaz.'); return; }
     }
@@ -175,13 +194,17 @@ export const PaymentTimeline: React.FC<{ auctionId: string }> = ({ auctionId }) 
             : data.payout_status === 'frozen'
               ? 'Zadržano (spor)'
               : 'Čaka na sprostitev',
-      isDone: !!data.paid_out_at,
+      // Deutscher Kommentar: Sobald die Mittel freigegeben sind, ist der Vorgang fuer beide Seiten abgeschlossen (gruen)
+      isDone: !!data.paid_out_at || data.payout_status === 'releasable' || data.payout_status === 'payout_pending',
       icon: <CreditCard size={20} />
     }
   ];
+  const allDone = steps.every((st) => st.isDone);
 
   return (
     <div className="bg-white rounded-[2.5rem] p-8 md:p-10 border border-slate-100 shadow-xl overflow-hidden relative">
+      {/* Deutscher Kommentar: Reklamationsstatus fuer beide Seiten ganz oben */}
+      <DisputeStatusBanner auctionId={auctionId} role={data.role === 'seller' ? 'seller' : 'buyer'} className="mb-6 relative z-10" />
       <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-8 relative z-10">
         {steps.map((step, idx) => {
           const isCurrent = !step.isDone && (idx === 0 || steps[idx - 1].isDone);
@@ -209,18 +232,38 @@ export const PaymentTimeline: React.FC<{ auctionId: string }> = ({ auctionId }) 
         })}
       </div>
 
+      {allDone && (
+        <div className="mt-6 pt-6 border-t border-slate-100 relative z-10">
+          <div className="flex items-start gap-3 bg-emerald-50 border border-emerald-200 rounded-2xl p-4">
+            <CheckCircle2 size={22} className="text-emerald-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="text-sm font-black text-emerald-800">Postopek je zaključen</p>
+              <p className="text-xs font-bold text-emerald-700 mt-0.5">
+                {data.role === 'seller'
+                  ? (data.paid_out_at
+                      ? 'Plačilo, predaja in prevzem so potrjeni, znesek vam je bil izplačan. S to dražbo ni treba storiti ničesar več.'
+                      : 'Plačilo, predaja in prevzem so potrjeni. Znesek je sproščen in je na voljo za izplačilo. S to dražbo ni treba storiti ničesar več.')
+                  : 'Plačilo in prevzem sta potrjena, znesek je sproščen prodajalcu. S to dražbo ni treba storiti ničesar več.'}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Deutscher Kommentar: Eigener Schalter "beschaedigt / nicht wie beschrieben" - ab Versand bis zur Bestaetigung (max. 14 Tage nach Versand); bei Abholung vor der PIN-Freigabe */}
       {data.role === 'buyer' && (
         (data.delivery_method === 'pickup' && data.status === 'HELD_IN_ESCROW') ||
-        (data.delivery_method !== 'pickup' && data.status === 'DELIVERED')
+        (data.delivery_method !== 'pickup' && (data.status === 'SHIPPED' || data.status === 'DELIVERED') &&
+          (!data.shipped_at || Date.now() <= new Date(data.shipped_at).getTime() + 14 * 86400000))
       ) && (
         <div className="mt-6 pt-6 border-t border-slate-100 relative z-10 space-y-2">
           <p className="text-[11px] font-bold text-slate-500">
             {data.delivery_method === 'pickup'
-              ? 'Če predmet ni takšen, kot je opisan, PIN kode ne razkrijte. Težavo prijavite z opisom razlike in fotografijami.'
-              : 'Če predmet ni takšen, kot je opisan, težavo prijavite z opisom razlike in fotografijami.'}
+              ? 'Če je predmet poškodovan ali ne ustreza opisu, PIN kode ne razkrijte. Težavo prijavite z opisom, razliko od oglasa in fotografijami.'
+              : 'Če je predmet poškodovan ali ne ustreza opisu, to prijavite z opisom, razliko od oglasa in fotografijami (mogoče do 14 dni od odpreme oziroma do potrditve prejema).'}
           </p>
-          <button onClick={() => { setKind('other'); setText(''); setDifference(''); setPhotos([]); setModal('buyer'); }} className="block text-[11px] font-black uppercase tracking-widest text-red-600 underline">
-            Predmet ne ustreza opisu / težava
+          <button onClick={() => { setKind('damaged'); setText(''); setDifference(''); setPhotos([]); setModal('buyer'); }} className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border-2 border-red-200 bg-red-50 text-red-700 text-xs font-black hover:bg-red-100 hover:border-red-300 transition-colors">
+            <AlertTriangle size={15} /> Prijavi poškodovan ali neustrezen predmet
           </button>
         </div>
       )}
@@ -233,19 +276,19 @@ export const PaymentTimeline: React.FC<{ auctionId: string }> = ({ auctionId }) 
               : <>Pošiljka s sledenjem{data.carrier_name ? ` (${data.carrier_name})` : ''}: <span className="font-black text-[#0A1128]">{data.tracking_number}</span></>}
           </p>
           {data.tracking_url && (
-            <a href={data.tracking_url} target="_blank" rel="noopener noreferrer" className="inline-block text-[11px] font-black uppercase tracking-widest text-[#0A1128] underline">
-              Preveri sledenje
+            <a href={data.tracking_url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border-2 border-slate-200 bg-white text-[#0A1128] text-xs font-black hover:border-[#FEBA4F] transition-colors mr-2">
+              <Truck size={15} /> Preveri sledenje
             </a>
           )}
 
           {data.role === 'buyer' && data.status === 'SHIPPED' && (
             data.not_received_allowed_from && new Date(data.not_received_allowed_from) > new Date() ? (
               <p className="text-[11px] font-bold text-slate-400">
-                Če pošiljka ne prispe, lahko težavo prijavite od {new Date(data.not_received_allowed_from).toLocaleDateString('sl-SI')}.
+                Pošiljka je na poti. Če ne prispe, jo lahko kot neprispelo prijavite od {new Date(data.not_received_allowed_from).toLocaleDateString('sl-SI')} dalje.
               </p>
             ) : (
-              <button onClick={() => { setKind('not_received'); setText(''); setDifference(''); setPhotos([]); setModal('buyer'); }} className="block text-[11px] font-black uppercase tracking-widest text-red-600 underline">
-                Pošiljka ni prispela / težava
+              <button onClick={() => { setKind('not_received'); setText(''); setDifference(''); setPhotos([]); setModal('buyer'); }} className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border-2 border-red-200 bg-red-50 text-red-700 text-xs font-black hover:bg-red-100 hover:border-red-300 transition-colors">
+                <AlertTriangle size={15} /> Pošiljka ni prispela
               </button>
             )
           )}
@@ -256,7 +299,7 @@ export const PaymentTimeline: React.FC<{ auctionId: string }> = ({ auctionId }) 
                 Kupec sporoča, da pošiljka ni prispela. Dokaz o oddaji predložite do {new Date(data.proof_requested_until).toLocaleString('sl-SI')}
                 {data.shipping_type === 'untracked' ? ', sicer bo kupcu vrnjen znesek.' : ', sicer bo kupcu vrnjen znesek in prejmete opomin.'}
               </p>
-              <button onClick={() => { setText(''); setPhotos([]); setModal('seller'); }} className="text-[11px] font-black uppercase tracking-widest text-red-700 underline">
+              <button onClick={() => { setText(''); setPhotos([]); setModal('seller'); }} className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-red-600 text-white text-xs font-black hover:bg-red-700 transition-colors">
                 Oddaj dokaz o oddaji
               </button>
             </div>
@@ -269,12 +312,13 @@ export const PaymentTimeline: React.FC<{ auctionId: string }> = ({ auctionId }) 
 
       {modal && (
         <Portal>
-          <div className="fixed inset-0 z-[300] flex items-center justify-center p-4 bg-black/50" onClick={() => !busy && setModal(null)}>
-            <div className="bg-white rounded-3xl p-6 w-full max-w-md space-y-4" onClick={e => e.stopPropagation()}>
+          <div className="fixed inset-0 z-[2100] flex items-center justify-center p-4 bg-[#0A1128]/70" onClick={() => !busy && setModal(null)}>
+            {/* Deutscher Kommentar: z-index ueber dem Status-Fenster (z-2000), sonst lag der Dialog dahinter */}
+            <div className="bg-white rounded-3xl p-6 w-full max-w-md space-y-4 max-h-[90dvh] overflow-y-auto shadow-2xl" onClick={e => e.stopPropagation()}>
               <h3 className="font-black text-[#0A1128] uppercase text-sm tracking-tight">
-                {modal === 'buyer' ? 'Prijava težave s pošiljko' : 'Dokaz o oddaji pošiljke'}
+                {modal === 'buyer' ? (kind === 'damaged' ? 'Prijava poškodovanega ali neustreznega predmeta' : 'Prijava težave s pošiljko') : 'Dokaz o oddaji pošiljke'}
               </h3>
-              {modal === 'buyer' && data.delivery_method !== 'pickup' && (
+              {modal === 'buyer' && data.delivery_method !== 'pickup' && kind !== 'damaged' && (
                 <div className="grid grid-cols-2 gap-2">
                   <button type="button" onClick={() => setKind('not_received')} className={`py-2 rounded-xl text-[11px] font-black uppercase border-2 ${kind === 'not_received' ? 'bg-[#0A1128] text-white border-[#0A1128]' : 'border-slate-200 text-slate-500'}`}>Ni prispela</button>
                   <button type="button" onClick={() => setKind('other')} className={`py-2 rounded-xl text-[11px] font-black uppercase border-2 ${kind === 'other' ? 'bg-[#0A1128] text-white border-[#0A1128]' : 'border-slate-200 text-slate-500'}`}>Druga težava</button>
@@ -285,10 +329,10 @@ export const PaymentTimeline: React.FC<{ auctionId: string }> = ({ auctionId }) 
                 onChange={e => setText(e.target.value)}
                 rows={5}
                 maxLength={modal === 'buyer' ? 1000 : 2000}
-                placeholder={modal === 'buyer' ? 'Opišite težavo (vsaj 10 znakov).' : 'Datum oddaje, pošta, številka potrdila ... (vsaj 10 znakov)'}
+                placeholder={modal === 'buyer' ? (kind === 'damaged' ? 'Opišite, kaj je poškodovano ali narobe (vsaj 10 znakov).' : 'Opišite težavo (vsaj 10 znakov).') : 'Datum oddaje, pošta, številka potrdila ... (vsaj 10 znakov)'}
                 className="w-full bg-slate-50 border border-slate-200 rounded-2xl p-3 text-base font-bold outline-none focus:ring-2 focus:ring-[#FEBA4F]"
               />
-              {modal === 'buyer' && kind === 'other' && (
+              {modal === 'buyer' && kind !== 'not_received' && (
                 <textarea
                   value={difference}
                   onChange={e => setDifference(e.target.value)}
@@ -300,7 +344,7 @@ export const PaymentTimeline: React.FC<{ auctionId: string }> = ({ auctionId }) 
               )}
               {(modal === 'seller' || modal === 'buyer') && (
                 <div className="space-y-2">
-                  <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">{modal === 'buyer' ? (kind === 'other' ? 'Fotografije dokaza (obvezno, do 5)' : 'Fotografije (neobvezno, do 5)') : 'Fotografija potrdila ali pošiljke (neobvezno, do 3)'}</p>
+                  <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">{modal === 'buyer' ? (kind !== 'not_received' ? 'Fotografije dokaza (obvezno, do 5)' : 'Fotografije (neobvezno, do 5)') : 'Fotografija potrdila ali pošiljke (neobvezno, do 3)'}</p>
                   <div className="flex flex-wrap gap-2">
                     {photos.map((p, i) => (
                       <div key={p.url} className="relative">

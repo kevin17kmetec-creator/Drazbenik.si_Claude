@@ -1,5 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { MessageSquare, Key, CheckCircle2, Star, FileText, Clock, Truck } from 'lucide-react';
+import { MessageSquare, Key, CheckCircle2, Star, FileText, Clock, Truck, AlertTriangle } from 'lucide-react';
+import { confirmDialog } from '../../lib/dialog';
+import { NOT_RECEIVED_MIN_DAYS_DOMESTIC } from '../../lib/shippingRules';
 import { toast } from '@/src/lib/toast';
 import { QRCodeSVG } from 'qrcode.react';
 import { LoadingButton } from '../ui/Common';
@@ -42,7 +44,7 @@ export const WinnerActions: React.FC<WinnerActionsProps> = ({
   const [pinLoading, setPinLoading] = useState(false);
 
   // Deutscher Kommentar: Prueft auf Abholung unter Beruecksichtigung von delivery_method und selected_delivery
-  const isPickup = Boolean(wonItem?.delivery_method === "pickup" || wonItem?.selected_delivery === "pickup");
+  const isPickup = Boolean(wonItem?.delivery_method === "pickup" || wonItem?.selected_delivery === "pickup" || (!wonItem?.delivery_method && !wonItem?.selected_delivery && wonItem?.delivery_option === "pickup_only"));
   const isFinished = Boolean(
     wonItem?.buyer_received ||
     wonItem?.post_auction_status === 'delivered' ||
@@ -64,7 +66,35 @@ export const WinnerActions: React.FC<WinnerActionsProps> = ({
       </div>
     )
   ) : null;
-  const isDeliveryUnset = Boolean(!wonItem?.delivery_method && !wonItem?.selected_delivery && !isFinished);
+  // Deutscher Kommentar: "Pošiljka ni prispela?" erscheint erst nach der Wartezeit ab Versand; zuerst Hinweise, dann das Meldeformular
+  const shippedMs = wonItem?.shipped_at ? new Date(wonItem.shipped_at).getTime() : 0;
+  const canReportNotArrived = Boolean(
+    shippedMs && !isPickup && !wonItem?.buyer_received && !isFinished &&
+    Date.now() >= shippedMs + NOT_RECEIVED_MIN_DAYS_DOMESTIC * 86400000 &&
+    !['disputed', 'refunded', 'cancelled'].includes(String(wonItem?.escrow_status || wonItem?.dispute_status || '').toLowerCase())
+  );
+  const openNotArrived = async () => {
+    const ok = await confirmDialog(
+      "Preden prijavite, da pošiljka ni prispela:\n\n• Preverite sledenje pošiljke in poštni nabiralnik (obvestilo o prispeli pošiljki).\n• Vprašajte na svoji pošti in pri sosedih oziroma domačih, ali je pošiljko kdo prevzel.\n• Pošiljke včasih zamujajo dan ali dva. Če rok za dostavo še ni dolgo mimo, počakajte še kakšen dan.\n\nČe pošiljke res ni, jo prijavite. Izplačilo prodajalcu se zadrži, prodajalec pa mora v 48 urah predložiti dokaz o oddaji.",
+      { confirmLabel: 'Prijavi, da pošiljka ni prispela', cancelLabel: 'Počakam še malo' } as any
+    );
+    if (!ok) return;
+    try { sessionStorage.setItem('timeline_open_dispute', String(wonItem.id)); } catch (e) {}
+    onOpenTimeline?.(wonItem.id);
+  };
+  const notArrivedBtn = canReportNotArrived && onOpenTimeline ? (
+    <button
+      type="button"
+      onClick={openNotArrived}
+      className="w-full flex items-center justify-center gap-1.5 bg-red-50 border-2 border-red-200 text-red-700 px-3 py-2 rounded-xl font-bold text-[10px] uppercase tracking-wider hover:bg-red-100 hover:border-red-300 transition-colors"
+    >
+      <AlertTriangle size={13} /> Pošiljka ni prispela?
+    </button>
+  ) : null;
+
+  // Deutscher Kommentar: Bei nur einer angebotenen Uebergabeart gibt es nichts zu waehlen
+  const fixedByOption = wonItem?.delivery_option === 'shipping_only' || wonItem?.delivery_option === 'pickup_only';
+  const isDeliveryUnset = Boolean(!wonItem?.delivery_method && !wonItem?.selected_delivery && !isFinished && !fixedByOption);
 
   // Deutscher Kommentar: Regelmaessiges Abrufen der Auktionsdaten alle 20 Sekunden, solange das PIN-Panel geoeffnet ist und der Artikel noch nicht empfangen wurde
   useEffect(() => {
@@ -163,7 +193,7 @@ export const WinnerActions: React.FC<WinnerActionsProps> = ({
             {isDeliveryUnset && isPaid && (
               <div className="flex flex-col items-center gap-1.5 p-2 bg-amber-50/80 border border-amber-200 rounded-xl text-center w-full my-1">
                 <span className="text-[11px] font-bold text-amber-800">
-                  Prodajalec še ni izbral načina predaje.
+                  Način predaje še ni izbran.
                 </span>
                 {onOpenDeliveryChooser && (
                   <button
@@ -227,6 +257,7 @@ export const WinnerActions: React.FC<WinnerActionsProps> = ({
                   Potrdi prejem
                 </button>
               ) : null}
+              {notArrivedBtn}
             </div>
           </div>
 
@@ -325,7 +356,7 @@ export const WinnerActions: React.FC<WinnerActionsProps> = ({
 
         {isDeliveryUnset && isPaid && (
           <div className="flex items-center gap-2 px-3 py-1.5 bg-amber-50 border border-amber-200 rounded-xl text-xs font-bold text-amber-800">
-            <span>Prodajalec še ni izbral načina predaje.</span>
+            <span>Način predaje še ni izbran.</span>
             {onOpenDeliveryChooser && (
               <button
                 type="button"
@@ -388,6 +419,7 @@ export const WinnerActions: React.FC<WinnerActionsProps> = ({
             Potrdi prejem
           </button>
         ) : null}
+        {notArrivedBtn}
 
         {/* Bewertung des Verkaeufers */}
         {(wonItem as any).review_submitted ? (

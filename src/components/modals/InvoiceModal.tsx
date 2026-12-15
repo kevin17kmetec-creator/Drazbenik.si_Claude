@@ -115,7 +115,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                   Račun in pogodba
                 </h3>
                 <p className="text-xs font-bold text-slate-400 truncate">
-                  {invoiceFileName} &bull; Uradni račun
+                  {invoiceFileName} &bull; {invoiceFileName.startsWith('kupoprodajna_pogodba') ? 'Kupoprodajna pogodba' : 'Kupoprodajna pogodba in račun za provizijo'}
                 </p>
               </div>
             </div>

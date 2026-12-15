@@ -14,6 +14,7 @@ import { checkStripeAccountStatusAction, deleteAccountAction } from '@/src/actio
 import { auth } from "../../lib/firebase";
 import { signOut, GoogleAuthProvider, linkWithPopup, unlink } from "firebase/auth";
 import { friendlyError } from '../../lib/friendlyError';
+import { getAuthHeaders } from '../../lib/authFetch';
 import { Portal } from '../ui/Portal';
 import { ConnectComponentsProvider, ConnectAccountManagement, ConnectPayouts, ConnectNotificationBanner } from '@stripe/react-connect-js';
 import { getStripeConnectInstance, resetStripeConnectInstance } from '../../lib/stripeConnect';
@@ -256,6 +257,8 @@ const SellerBalance: React.FC = () => {
     inTransitCents?: number;
     escrowCents?: number;
     releasableCents?: number;
+    payableCents?: number;
+    settlingCents?: number;
     paidOutCents?: number;
     paidOutCount?: number;
     stripeError?: boolean;
@@ -291,7 +294,7 @@ const SellerBalance: React.FC = () => {
   }, []);
 
   const handleRequestPayout = async () => {
-    const releasable = balance?.releasableCents || 0;
+    const releasable = balance?.payableCents ?? balance?.releasableCents ?? 0;
     const minCents = 1000;
     if (releasable < minCents) {
       toast.error("Najmanjši znesek za izplačilo je 10,00 €.");
@@ -392,7 +395,9 @@ const SellerBalance: React.FC = () => {
     );
   }
 
-  const releasable = balance.releasableCents || 0;
+  // Deutscher Kommentar: Auszahlbar ist nur, was beim Zahlungspartner bereits verfuegbar ist
+  const releasable = balance.payableCents ?? balance.releasableCents ?? 0;
+  const settling = balance.settlingCents || 0;
   const isBelowMin = releasable < 1000;
 
   return (
@@ -481,6 +486,10 @@ const SellerBalance: React.FC = () => {
               <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
               Izplačevanje v teku...
             </>
+          ) : isBelowMin && releasable === 0 && settling === 0 ? (
+            'Ni sredstev za izplačilo'
+          ) : isBelowMin && releasable === 0 ? (
+            'Sredstva se še poravnavajo'
           ) : isBelowMin ? (
             `Najmanj 10,00 € (Na voljo: ${formatEur(releasable)})`
           ) : (
@@ -489,6 +498,11 @@ const SellerBalance: React.FC = () => {
         </button>
       </div>
 
+      {settling > 0 && (
+        <p className="text-[11px] font-bold text-amber-700 bg-amber-50 border border-amber-100 rounded-xl p-3 mb-3 leading-relaxed">
+          {formatEur(settling)} je že sproščenih, vendar jih plačilni partner še poravnava (običajno 2 do 7 dni po plačilu kupca). Izplačilo bo mogoče takoj po poravnavi.
+        </p>
+      )}
       <p className="text-[11px] font-bold text-slate-500 leading-relaxed">
         Sredstva se sprostijo, ko kupec potrdi prejem. Izplačate jih lahko kadar koli ali pa se samodejno izplačajo po 30 dneh. Stroške izplačil krijemo mi, prejmete celoten znesek.
       </p>
@@ -534,6 +548,16 @@ export const SettingsView: React.FC<{
   const activeTab = propActiveTab !== undefined ? propActiveTab : localActiveTab;
   const setActiveTab = propSetActiveTab !== undefined ? propSetActiveTab : setLocalActiveTab;
   const [isSaving, setIsSaving] = useState(false);
+  // Deutscher Kommentar: Offene E-Mail-Aenderung (wartet auf Bestaetigung, 10 Min.)
+  const [pendingEmail, setPendingEmail] = useState<{ newEmail: string; expiresAt: number } | null>(null);
+  const loadPendingEmail = async () => {
+    try {
+      const r = await fetch('/api/auth/email-change-status', { headers: await getAuthHeaders() });
+      const d = await r.json();
+      setPendingEmail(d?.pending ? { newEmail: d.newEmail, expiresAt: d.expiresAt } : null);
+    } catch { /* Anzeige optional */ }
+  };
+  useEffect(() => { loadPendingEmail(); }, []);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [stripeStatusChecked, setStripeStatusChecked] = useState(false);
   const [authProvidersRefresh, setAuthProvidersRefresh] = useState(0);
@@ -832,7 +856,8 @@ export const SettingsView: React.FC<{
       setPendingAvatarFile(null);
       isFormDirtyRef.current = false;
       if (result && result.emailChangeSent) {
-        toast.success("Podatki so shranjeni. Na nov e-poštni naslov smo poslali potrditveno povezavo.");
+        toast.success("Podatki so shranjeni. Na nov e-poštni naslov smo poslali potrditveno povezavo (velja 10 minut). Do potrditve ostane stari naslov.");
+        loadPendingEmail();
       } else {
         toast.success("Podatki so shranjeni.");
       }
@@ -1118,6 +1143,11 @@ export const SettingsView: React.FC<{
                           onChange={e => isPasswordUser && setFormData({...formData, email: e.target.value})}
                           className={`w-full border border-slate-200 rounded-xl px-4 py-3 font-bold outline-none transition-colors ${!isPasswordUser ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : 'bg-slate-50 focus:border-[#FEBA4F]'}`} 
                         />
+                        {pendingEmail && pendingEmail.expiresAt > Date.now() && (
+                          <p className="mt-2 text-xs font-bold text-amber-600">
+                            Čaka na potrditev: {pendingEmail.newEmail}. Potrdite povezavo v e-pošti do {new Date(pendingEmail.expiresAt).toLocaleTimeString('sl-SI', { hour: '2-digit', minute: '2-digit' })}, sicer ostane stari naslov.
+                          </p>
+                        )}
                       </div>
                     </div>
                 </div>
@@ -1358,6 +1388,10 @@ export const SettingsView: React.FC<{
                                 </>
                             ) : (
                                 <>
+                                    {/* Deutscher Kommentar: Pflichtangaben der verantwortlichen Person (sonst bleibt das Profil unvollstaendig und Verkauf/Gebote sind gesperrt) */}
+                                    <div><label className="block text-[10px] font-black uppercase tracking-widest text-slate-400 mb-2">{t('firstName')}</label><input type="text" value={formData.firstName} onChange={e => setFormData({...formData, firstName: e.target.value})} className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 font-bold outline-none focus:border-[#FEBA4F]" /></div>
+                                    <div><label className="block text-[10px] font-black uppercase tracking-widest text-slate-400 mb-2">{t('lastName')}</label><input type="text" value={formData.lastName} onChange={e => setFormData({...formData, lastName: e.target.value})} className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 font-bold outline-none focus:border-[#FEBA4F]" /></div>
+                                    <div className="md:col-span-2"><label className="block text-[10px] font-black uppercase tracking-widest text-slate-400 mb-2">Letnica rojstva odgovorne osebe (min. 18 let, po prvem shranjevanju je ni mogoče spremeniti)</label><input type="text" inputMode="numeric" maxLength={4} placeholder="npr. 1985" disabled={Boolean(user?.birth_year)} value={formData.birthYear} onChange={e => setFormData({...formData, birthYear: e.target.value.replace(/\D/g, '')})} className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 font-bold outline-none focus:border-[#FEBA4F] disabled:opacity-60 disabled:cursor-not-allowed" /></div>
                                     <div className="md:col-span-2"><label className="block text-[10px] font-black uppercase tracking-widest text-slate-400 mb-2">{t('companyName')}</label><input type="text" value={formData.companyName} onChange={e => setFormData({...formData, companyName: e.target.value})} className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 font-bold outline-none focus:border-[#FEBA4F]" /></div>
                                     <div><label className="block text-[10px] font-black uppercase tracking-widest text-slate-400 mb-2">{t('taxNumber')}</label><input type="text" value={formData.taxNumber} onChange={e => setFormData({...formData, taxNumber: e.target.value})} className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 font-bold outline-none focus:border-[#FEBA4F]" /></div>
                                     <div><label className="block text-[10px] font-black uppercase tracking-widest text-slate-400 mb-2">Matična številka</label><input type="text" value={formData.regNumber} onChange={e => setFormData({...formData, regNumber: e.target.value})} className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 font-bold outline-none focus:border-[#FEBA4F]" /></div>
@@ -1515,7 +1549,7 @@ export const SettingsView: React.FC<{
 
                           {showPayoutSetup && (
                             <div className="mt-6 border-t-2 border-slate-200 pt-6">
-                              /* Callbacks fuer Rechtliches und Auktionserstellung im Profil verknuepfen */
+                              {/* Deutscher Kommentar: Callbacks fuer Rechtliches und Auktionserstellung im Profil verknuepfen */}
                               <PayoutSetupView
                                 userData={user}
                                 onRefreshUserData={onRefreshUser}

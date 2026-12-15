@@ -156,7 +156,7 @@ export const Footer: React.FC<FooterProps> = ({
                         <ul className="space-y-2.5 text-xs md:text-sm font-semibold text-slate-400">
                             <li>
                                 <button 
-                                    onClick={() => onLegal('how')} 
+                                    onClick={() => (onNavigate ? onNavigate('howItWorks') : onLegal('how'))} 
                                     className="hover:text-white transition-colors text-left"
                                 >
                                     Kako delujejo dražbe?

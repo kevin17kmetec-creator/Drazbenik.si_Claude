@@ -14,7 +14,7 @@ import {
   Preview,
 } from '@react-email/components';
 
-export type AuthEmailType = 'verify_email' | 'reset_password' | 'email_changed' | 'mfa_enrollment';
+export type AuthEmailType = 'verify_email' | 'reset_password' | 'email_changed' | 'mfa_enrollment' | 'email_change_confirm' | 'email_change_notice';
 
 export interface AuthEmailProps {
   type: AuthEmailType;
@@ -68,6 +68,28 @@ export const AuthEmailTemplate: React.FC<AuthEmailProps> = ({
       subheadline = 'Obveščamo vas, da je bil e-poštni naslov vašega računa uspešno spremenjen. Če ste to spremembo opravili vi, ni potrebna nobena nadaljnja akcija.';
       ctaText = 'Prijavi se z novim naslovom';
       highlightNote = 'Če te spremembe niste opravili vi, nemudoma kontaktirajte našo podporo.';
+      break;
+
+    case 'email_change_confirm':
+      previewText = 'Potrdite nov e-poštni naslov za dražbenik.si';
+      badgeText = 'POTRDITEV NOVEGA NASLOVA';
+      badgeBg = '#3B82F6';
+      badgeColor = '#FFFFFF';
+      headline = 'Potrdite nov e-poštni naslov';
+      subheadline = 'Prejeli smo zahtevo za spremembo e-poštnega naslova vašega računa na ta naslov. Za potrditev kliknite spodnji gumb.';
+      ctaText = 'Potrdi spremembo';
+      highlightNote = 'Povezava velja 10 minut. Če spremembe ne potrdite, ostane račun na starem e-poštnem naslovu.';
+      break;
+
+    case 'email_change_notice':
+      previewText = 'Zahteva za spremembo e-poštnega naslova';
+      badgeText = 'VARNOSTNO OBVESTILO';
+      badgeBg = '#EF4444';
+      badgeColor = '#FFFFFF';
+      headline = 'Zahteva za spremembo e-poštnega naslova';
+      subheadline = 'Za vaš račun je bila zahtevana sprememba e-poštnega naslova. Sprememba začne veljati šele, ko jo potrdite na novem naslovu (v 10 minutah). Če ste zahtevo oddali vi, ni potrebno ničesar storiti.';
+      ctaText = 'Odpri račun';
+      highlightNote = 'Če zahteve niste oddali vi, nemudoma zamenjajte geslo in nas kontaktirajte.';
       break;
 
     case 'mfa_enrollment':

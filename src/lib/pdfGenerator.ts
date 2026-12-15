@@ -396,7 +396,11 @@ export async function generateInvoicePDF(
       }
     }
 
-    const itemTitle = (typeof auction.title === 'object' ? (auction.title?.SLO || auction.title?.EN) : auction.title) || 'Dražbeni predmet';
+    // Deutscher Kommentar: Bei Sammelzahlung (Paket) alle Teilartikel in der Rechnungsposition auflisten
+    const baseItemTitle = (typeof auction.title === 'object' ? (auction.title?.SLO || auction.title?.EN) : auction.title) || 'Dražbeni predmet';
+    const itemTitle = (auction.is_bundle && Array.isArray(auction.bundle_items) && auction.bundle_items.length > 0)
+      ? `${baseItemTitle}: ${auction.bundle_items.map((b: any, i: number) => `${i + 1}) ${b.title}`).join('; ')}`.slice(0, 600)
+      : baseItemTitle;
     const auctionId = auction.id || transaction.auction_id || 'ni podatka';
     const deliveryMethod = auction.delivery_method === 'post' ? 'Dostava po pošti' : auction.delivery_method === 'pickup' ? 'Osebni prevzem na lokaciji prodajalca' : 'Osebni prevzem ali po dogovoru';
 
@@ -583,12 +587,22 @@ export async function generateInvoicePDF(
         yPos += 15;
       }
 
+      // Deutscher Kommentar: Versandkosten (vom Verkaeufer festgelegt, gehen vollstaendig an den Verkaeufer) getrennt ausweisen
+      const shippingCostPdf = Number(transaction.shipping_cost ?? (transaction.shipping_cents ? transaction.shipping_cents / 100 : 0)) || 0;
+      if (shippingCostPdf > 0) {
+        setRegular();
+        doc.fontSize(8.5).fillColor(colorMuted).text('Poštnina:', totalsLeft, yPos);
+        setBold();
+        doc.fontSize(8.5).fillColor(colorDark).text(`${formatEuro(shippingCostPdf)} €`, totalsLeft + 120, yPos, { width: 110, align: 'right' });
+        yPos += 15;
+      }
+
       doc.strokeColor(colorDark).lineWidth(1.5).moveTo(totalsLeft, yPos).lineTo(totalsValueRight, yPos).stroke();
       yPos += 7;
 
       setBold();
       doc.fontSize(10).fillColor(colorDark).text('SKUPAJ ZA PLAČILO:', totalsLeft, yPos);
-      doc.fontSize(10.5).text(`${formatEuro(itemPrice)} €`, totalsLeft + 120, yPos, { width: 110, align: 'right' });
+      doc.fontSize(10.5).text(`${formatEuro(itemPrice + shippingCostPdf)} €`, totalsLeft + 120, yPos, { width: 110, align: 'right' });
 
       // Legal Footer at bottom of Page 1
       const footerY = 665;

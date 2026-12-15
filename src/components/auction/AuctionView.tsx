@@ -363,13 +363,16 @@ export default function AuctionView({
                     </div>
                   )}
                 </div>
-                <button 
+{/* Deutscher Kommentar: Beobachten ist nur bei laufenden Auktionen sinnvoll */}
+                {!isEnded && (
+                                <button 
                   onClick={(e) => { e.stopPropagation(); onWatchToggle?.(); }}
                   className={`flex flex-col items-center justify-center p-3 border rounded-2xl transition-all min-w-[80px] shrink-0 group ${isWatched ? 'bg-[#FEBA4F] border-[#FEBA4F]' : 'bg-slate-50 border-slate-200 hover:border-[#FEBA4F] hover:bg-white'}`}
                 >
                   <Eye size={20} className={`${isWatched ? 'text-[#0A1128]' : 'text-slate-400 group-hover:text-[#FEBA4F]'} transition-colors`} />
                   <span className={`text-[9px] font-black uppercase tracking-widest ${isWatched ? 'text-[#0A1128]' : 'text-slate-500 group-hover:text-[#0A1128]'}`}>{t('watch')}</span>
                 </button>
+                )}
                 <ShareButton item={item} language={language} t={t} variant="tile" />
               </div>
 

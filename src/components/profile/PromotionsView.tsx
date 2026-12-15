@@ -1,3 +1,4 @@
+import { ShareMenu } from '../ui/ShareButton';
 import React, { useEffect, useState, useCallback } from 'react';
 import { Star, Gift, Copy, Share2, Users, Tag, CheckCircle2, Clock, XCircle, Percent } from 'lucide-react';
 import { toast } from 'sonner';
@@ -51,6 +52,7 @@ export const PromotionsView: React.FC = () => {
 
   useEffect(() => { load(); }, [load]);
 
+  const [shareOpen, setShareOpen] = useState(false);
   const copyLink = async () => {
     if (!data?.referral.link) return;
     try {
@@ -61,13 +63,11 @@ export const PromotionsView: React.FC = () => {
     }
   };
 
-  const shareLink = async () => {
+  // Deutscher Kommentar: Oeffnet dasselbe Teilen-Menue wie bei Auktionen (WhatsApp, Messenger, Facebook, Instagram ... und Link kopieren)
+  const shareText = 'Pridruži se mi na Dražbeniku – spletnih dražbah. Z mojo povezavo se registriraš in oba dobiva dodatne objave.';
+  const shareLink = () => {
     if (!data?.referral.link) return;
-    const text = 'Pridruži se mi na Dražbeniku – spletnih dražbah. Z mojo povezavo se registriraš in oba dobiva dodatne objave.';
-    if (navigator.share) {
-      try { await navigator.share({ title: 'Dražbenik', text, url: data.referral.link }); return; } catch { /* Abbruch */ }
-    }
-    copyLink();
+    setShareOpen(true);
   };
 
   const redeemCode = async () => {
@@ -244,6 +244,7 @@ export const PromotionsView: React.FC = () => {
           )}
         </div>
       )}
+      <ShareMenu open={shareOpen} onClose={() => setShareOpen(false)} url={data?.referral.link || ''} title="Povabilo na Dražbenik.si" text={shareText} language="SLO" />
     </div>
   );
 };

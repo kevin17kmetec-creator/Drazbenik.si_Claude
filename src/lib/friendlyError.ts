@@ -26,7 +26,8 @@ export function friendlyError(err: any, fallback: string): string {
   }
 
   // 2. Extract error message
-  const rawMessage = typeof err?.message === 'string' ? err.message.trim() : '';
+  // Deutscher Kommentar: Viele Aufrufer uebergeben direkt den Fehlertext des Servers (String) - diesen nicht verwerfen
+  const rawMessage = typeof err === 'string' ? err.trim() : (typeof err?.message === 'string' ? err.message.trim() : '');
 
   // 3. Fallback on empty message or technical patterns
   const technicalRegex = /(failed to fetch|networkerror|unexpected token|firebase|firestore|permission|insufficient|typeerror|undefined|\bnull\b|json|stripe|gemini|\.js:\d+|^\{)/i;

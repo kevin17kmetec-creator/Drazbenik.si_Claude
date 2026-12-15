@@ -36,9 +36,19 @@ interface DisputeItem {
   proof_requested_until: string | null;
   seller_proof_note: string | null;
   seller_proof_at: string | null;
+  auction_id?: string | null;
+  info_open?: boolean;
+  info_target?: string | null;
+  info_requested_at?: string | null;
+  info_answered_at?: string | null;
   seller_proof_photo_urls?: string[];
   buyer_photo_urls?: string[];
   difference?: string | null;
+  listing?: {
+    title: string; description: string; images: string[]; specifications: Record<string, any>;
+    category?: string; condition?: string; delivery_option?: string | null; shipping_cost?: number | null;
+    price: number; location?: string; bundle_items?: any[] | null;
+  } | null;
   delivery_method?: string | null;
   chargeback_open?: boolean;
   chargeback_status?: string | null;
@@ -66,12 +76,53 @@ export const AdminDisputesPanel: React.FC = () => {
   const [items, setItems] = useState<DisputeItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<'OPEN' | 'RESOLVED' | 'ALL'>('OPEN');
-  const [kindFilter, setKindFilter] = useState<'' | 'not_received' | 'other'>('');
+  const [kindFilter, setKindFilter] = useState<'' | 'not_received' | 'other' | 'damaged'>('');
   const [query, setQuery] = useState('');
   const [onlySuspicious, setOnlySuspicious] = useState(false);
   const [onlyNoProof, setOnlyNoProof] = useState(false);
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
+  // Deutscher Kommentar: Rueckfrage an Kaeufer/Verkaeufer und Verlauf des Support-Gespraechs
+  const [infoTarget, setInfoTarget] = useState<Record<string, 'seller' | 'buyer'>>({});
+  const [infoText, setInfoText] = useState<Record<string, string>>({});
+  const [threads, setThreads] = useState<Record<string, Array<{ id: string; from_platform: boolean; content: string; image_url: string | null; created_at: string }> | undefined>>({});
+
+  const loadThread = async (it: DisputeItem, target: 'seller' | 'buyer') => {
+    const userId = target === 'buyer' ? it.buyer?.id : it.seller?.id;
+    if (!it.auction_id || !userId) return;
+    try {
+      const res = await fetch(`/api/admin/support/thread?auction_id=${encodeURIComponent(it.auction_id)}&user_id=${encodeURIComponent(userId)}`, { headers: await getAuthHeaders() });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Napaka pri nalaganju pogovora.');
+      setThreads(t => ({ ...t, [`${it.order_id}_${target}`]: data.messages || [] }));
+    } catch (e: any) {
+      toast.error(e.message || 'Napaka pri nalaganju pogovora.');
+    }
+  };
+
+  const requestInfo = async (it: DisputeItem) => {
+    const target = infoTarget[it.order_id] || 'seller';
+    const message = (infoText[it.order_id] || '').trim();
+    if (message.length < 5) { toast.error('Vpišite sporočilo (vsaj 5 znakov).'); return; }
+    setBusyId(it.order_id);
+    try {
+      const res = await fetch(`/api/admin/orders/${it.order_id}/request-info`, {
+        method: 'POST',
+        headers: { ...(await getAuthHeaders()), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target, message })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Napaka pri pošiljanju.');
+      toast.success(`Sporočilo je poslano ${target === 'buyer' ? 'kupcu' : 'prodajalcu'}. Vidi ga v klepetu kot Dražbenik.si.`);
+      setInfoText(x => ({ ...x, [it.order_id]: '' }));
+      await loadThread(it, target);
+      load();
+    } catch (e: any) {
+      toast.error(e.message || 'Napaka pri pošiljanju.');
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -131,7 +182,8 @@ export const AdminDisputesPanel: React.FC = () => {
           <select value={kindFilter} onChange={e => setKindFilter(e.target.value as any)} className="px-3 py-2 rounded-xl text-xs font-black uppercase border-2 border-slate-200 text-slate-600 bg-white">
             <option value="">Vse vrste</option>
             <option value="not_received">Ni prispelo</option>
-            <option value="other">Druga težava / ne ustreza opisu</option>
+            <option value="damaged">Poškodovan / neustrezen predmet</option>
+            <option value="other">Druga težava</option>
           </select>
           <input value={query} onChange={e => setQuery(e.target.value)} placeholder="Iskanje (predmet, uporabnik, sledenje)" className="px-3 py-2 rounded-xl text-base font-bold border-2 border-slate-200 outline-none min-w-[220px]" />
           <label className="flex items-center gap-1 text-xs font-black uppercase text-slate-500"><input type="checkbox" checked={onlySuspicious} onChange={e => setOnlySuspicious(e.target.checked)} /> Sumljivi kupci</label>
@@ -152,7 +204,7 @@ export const AdminDisputesPanel: React.FC = () => {
               <p className="text-[11px] font-bold text-slate-400">Naročilo {it.order_id} · odprto {fmt(it.created_at)}</p>
             </div>
             <div className="flex flex-wrap gap-2">
-              <span className="px-3 py-1 rounded-full bg-slate-100 text-[10px] font-black uppercase">{it.kind === 'not_received' ? 'Ni prispelo' : 'Druga težava'}</span>
+              <span className="px-3 py-1 rounded-full bg-slate-100 text-[10px] font-black uppercase">{it.kind === 'not_received' ? 'Ni prispelo' : it.kind === 'damaged' ? 'Poškodovan / neustrezen' : 'Druga težava'}</span>
               <span className="px-3 py-1 rounded-full bg-slate-100 text-[10px] font-black uppercase">{it.shipping_type === 'untracked' ? 'Brez sledenja' : it.shipping_type === 'tracked' ? 'S sledenjem' : '-'}</span>
               {it.suspicious_buyer && <span className="px-3 py-1 rounded-full bg-red-100 text-red-700 text-[10px] font-black uppercase flex items-center gap-1"><AlertTriangle size={12} /> Pogoste prijave kupca</span>}
               {it.status === 'RESOLVED' && <span className="px-3 py-1 rounded-full bg-emerald-100 text-emerald-700 text-[10px] font-black uppercase flex items-center gap-1"><CheckCircle2 size={12} /> {it.resolution || 'Razrešeno'}</span>}
@@ -190,9 +242,82 @@ export const AdminDisputesPanel: React.FC = () => {
             </div>
           </div>
 
+          {it.listing && (it.kind === 'damaged' || it.kind === 'other') && (
+            <details className="bg-amber-50 border border-amber-200 rounded-2xl p-3 text-xs text-slate-700" open={it.kind === 'damaged'}>
+              <summary className="font-black uppercase tracking-wider text-amber-800 cursor-pointer">Oglas, kot je bil objavljen (za primerjavo)</summary>
+              <div className="mt-2 space-y-1">
+                <p><span className="font-black text-slate-400 uppercase">Naslov:</span> {it.listing.title}</p>
+                <p className="whitespace-pre-line"><span className="font-black text-slate-400 uppercase">Opis:</span> {it.listing.description || '/'}</p>
+                <p><span className="font-black text-slate-400 uppercase">Kategorija / stanje:</span> {it.listing.category || '/'} / {it.listing.condition || '/'}</p>
+                <p><span className="font-black text-slate-400 uppercase">Način predaje:</span> {it.listing.delivery_option || '/'}{it.listing.shipping_cost != null ? ` · poštnina ${it.listing.shipping_cost} €` : ''} · <span className="font-black text-slate-400 uppercase">Cena:</span> {it.listing.price} €</p>
+                {it.listing.specifications && Object.keys(it.listing.specifications).length > 0 && (
+                  <p><span className="font-black text-slate-400 uppercase">Specifikacije:</span> {Object.entries(it.listing.specifications).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join(' · ')}</p>
+                )}
+                {it.listing.bundle_items && it.listing.bundle_items.length > 0 && (
+                  <p><span className="font-black text-slate-400 uppercase">Predmeti v paketu:</span> {it.listing.bundle_items.map((b: any) => b.title).join('; ')}</p>
+                )}
+                {it.listing.images && it.listing.images.length > 0 && (
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    {it.listing.images.map((u, i) => (
+                      <a key={i} href={u} target="_blank" rel="noopener noreferrer"><img src={u} alt={`Slika oglasa ${i + 1}`} className="h-20 w-20 object-cover rounded-xl border border-slate-200" /></a>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </details>
+          )}
+
           <div className="space-y-1 bg-slate-50 rounded-2xl p-3">
             <StatsLine label="Kupec" u={it.buyer} />
             <StatsLine label="Prodajalec" u={it.seller} />
+          </div>
+
+          {/* Deutscher Kommentar: Zusaetzliche Angaben verlangen - eroeffnet ein Gespraech im Chat des Nutzers (Absender: Dražbenik.si) */}
+          <div className="space-y-2 border border-blue-100 bg-blue-50/50 rounded-2xl p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-black text-[#0A1128]">Dodatne informacije ali dokazi (pogovor v klepetu)</p>
+              {it.info_open
+                ? <span className="px-3 py-1 rounded-full bg-blue-100 text-blue-800 text-[10px] font-black uppercase">Čakamo odgovor: {it.info_target === 'buyer' ? 'kupec' : 'prodajalec'} (od {fmt(it.info_requested_at || null)})</span>
+                : it.info_answered_at
+                  ? <span className="px-3 py-1 rounded-full bg-emerald-100 text-emerald-700 text-[10px] font-black uppercase">Odgovor prejet {fmt(it.info_answered_at)}</span>
+                  : null}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {(['seller', 'buyer'] as const).map(tg => (
+                <button key={tg} type="button" onClick={() => { setInfoTarget(x => ({ ...x, [it.order_id]: tg })); loadThread(it, tg); }}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-black border-2 ${(infoTarget[it.order_id] || 'seller') === tg ? 'bg-[#0A1128] text-white border-[#0A1128]' : 'bg-white text-slate-600 border-slate-200'}`}>
+                  {tg === 'seller' ? 'Prodajalec' : 'Kupec'}
+                </button>
+              ))}
+              <button type="button" onClick={() => loadThread(it, infoTarget[it.order_id] || 'seller')} className="px-3 py-1.5 rounded-xl text-xs font-black border-2 border-slate-200 bg-white text-slate-600">Prikaži / osveži pogovor</button>
+            </div>
+            {(() => {
+              const th = threads[`${it.order_id}_${infoTarget[it.order_id] || 'seller'}`];
+              if (!th) return null;
+              if (th.length === 0) return <p className="text-xs font-bold text-slate-400">V tem pogovoru še ni sporočil.</p>;
+              return (
+                <div className="max-h-64 overflow-y-auto space-y-1.5 bg-white rounded-xl border border-slate-200 p-2">
+                  {th.map(m => (
+                    <div key={m.id} className={`flex ${m.from_platform ? 'justify-end' : 'justify-start'}`}>
+                      <div className={`max-w-[80%] rounded-xl px-3 py-2 text-xs font-semibold ${m.from_platform ? 'bg-[#0A1128] text-white' : 'bg-slate-100 text-slate-800'}`}>
+                        <p className="text-[10px] font-black opacity-70 mb-0.5">{m.from_platform ? 'Dražbenik.si' : ((infoTarget[it.order_id] || 'seller') === 'buyer' ? 'Kupec' : 'Prodajalec')} · {fmt(m.created_at)}</p>
+                        {m.content && <p className="whitespace-pre-line break-words">{m.content}</p>}
+                        {m.image_url && <a href={m.image_url} target="_blank" rel="noopener noreferrer"><img src={m.image_url} alt="Priloga" className="mt-1 h-24 w-24 object-cover rounded-lg border border-slate-200" /></a>}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
+            <textarea
+              rows={2}
+              maxLength={2000}
+              placeholder={`Sporočilo za ${(infoTarget[it.order_id] || 'seller') === 'buyer' ? 'kupca' : 'prodajalca'} (npr. katere dokaze še potrebujete)`}
+              value={infoText[it.order_id] || ''}
+              onChange={e => setInfoText(x => ({ ...x, [it.order_id]: e.target.value }))}
+              className="w-full bg-white border border-slate-200 rounded-xl py-2 px-3 text-sm font-bold outline-none"
+            />
+            <button disabled={busyId === it.order_id} onClick={() => requestInfo(it)} className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-black uppercase tracking-wider disabled:opacity-50">Pošlji sporočilo</button>
           </div>
 
           {it.status === 'OPEN' && (

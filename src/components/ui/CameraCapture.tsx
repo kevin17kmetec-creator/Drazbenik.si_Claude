@@ -91,7 +91,7 @@ export const CameraCapture: React.FC<CameraCaptureProps> = ({ isOpen, onClose, o
 
   return (
     <Portal>
-      <div className="fixed inset-0 z-[400] bg-black flex flex-col" role="dialog" aria-modal="true">
+      <div className="fixed inset-0 z-[2200] bg-black flex flex-col" role="dialog" aria-modal="true">
         <div className="flex items-center justify-between p-3 text-white">
           <button onClick={onClose} className="p-2 rounded-full bg-white/10" aria-label="Zapri"><X size={22} /></button>
           <p className="text-xs font-bold uppercase tracking-widest">{`Posneto: ${thumbs.length} · še ${Math.max(0, left)}`}</p>

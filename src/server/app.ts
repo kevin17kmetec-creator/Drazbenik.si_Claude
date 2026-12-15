@@ -57,7 +57,7 @@ import React from 'react';
 import { AuctionEmailTemplate } from '../emails/AuctionEmailTemplate';
 import { AuthEmailTemplate } from '../emails/AuthEmailTemplate';
 import { GoogleGenAI } from "@google/genai";
-import { finalizeAuction, processAuctionCrons } from './cronProcessor';
+import { finalizeAuction, processAuctionCrons, applyUnpaidStrikeOncePerPackage } from './cronProcessor';
 import { generateInvoicePDF, generateCertificatePDF, generateSubscriptionInvoicePDF } from '../lib/pdfGenerator';
 import {
   sendEndingSoonNotification,
@@ -69,8 +69,7 @@ import {
   sendSecondChanceOfferNotification,
   sendSecondChanceFailedSellerNotification,
   sendAuctionEmail,
-  getBaseAppUrl
-} from './emailService';
+  getBaseAppUrl, normalizeAuctionImage } from './emailService';
 import { syncPublicProfile } from './publicProfile';
 import { TERMS_VERSION } from '../lib/termsVersion';
 import { BUSINESS_USERS_ENABLED, NEW_SELLER_MAX_PRICE_EUR, NEW_SELLER_SALES_THRESHOLD } from '../lib/featureFlags';
@@ -119,7 +118,7 @@ import { claimIdentityLock, releaseIdentityLock, markIdentityBlocked, normalizeT
 import { getIncrement } from '../lib/bidIncrement';
 import { registerSeoRoutes } from './seo';
 import { CSP_HEADER } from './csp';
-import { createNotification, isUserOnline } from './notifications';
+import { createNotification } from './notifications';
 
 const resendClient = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
 const adminEmailAddress = process.env.ADMIN_EMAIL || 'info@drazbenik.si';
@@ -187,6 +186,51 @@ export async function isAdminUser(uid: string): Promise<boolean> {
     return true;
   }
   return false;
+}
+
+// Deutscher Kommentar: Benachrichtigung auf der Plattform fuer alle Administratoren (neue Antworten, Nachweise, Reklamationen)
+let adminUidCache: { ids: string[]; at: number } | null = null;
+async function getAdminUids(): Promise<string[]> {
+  if (adminUidCache && Date.now() - adminUidCache.at < 5 * 60 * 1000) return adminUidCache.ids;
+  const ids = new Set<string>((process.env.ADMIN_UIDS || '').split(',').map(s => s.trim()).filter(Boolean));
+  try {
+    const snap = await adminDb.collection('users').where('role', '==', 'admin').limit(20).get();
+    snap.docs.forEach((d: any) => ids.add(d.id));
+  } catch (e: any) {
+    console.warn('[getAdminUids] query failed:', e?.message);
+  }
+  adminUidCache = { ids: Array.from(ids), at: Date.now() };
+  return adminUidCache.ids;
+}
+async function notifyAdmins(opts: { auctionId: string; message: string; excludeUid?: string; type?: 'admin_alert' | 'item_damaged' }) {
+  try {
+    const ids = (await getAdminUids()).filter((id) => id && id !== opts.excludeUid);
+    if (ids.length === 0) return;
+    let title = 'Predmet dražbe';
+    let imageUrl = '';
+    let price = 0;
+    try {
+      const aSnap = await adminDb.collection('auctions').doc(opts.auctionId || '_').get();
+      if (aSnap.exists) {
+        const a: any = aSnap.data() || {};
+        title = a?.title?.SLO || title;
+        imageUrl = normalizeAuctionImage(a?.images?.[0]) || '';
+        price = Number(a.current_price || a.currentBid || 0);
+      }
+    } catch (e) {}
+    await Promise.all(ids.map((userId) => createNotification({
+      userId,
+      type: opts.type || 'admin_alert',
+      auctionId: opts.auctionId || '',
+      auctionTitle: title,
+      imageUrl,
+      price,
+      message: opts.message,
+      target: 'admin'
+    })));
+  } catch (e: any) {
+    console.warn('[notifyAdmins] failed:', e?.message);
+  }
 }
 
 async function assertVerifiedUser(userId: string, userData: any): Promise<void> {
@@ -354,6 +398,40 @@ async function getBuyerTaxContext(userId: string, userData: any): Promise<{ coun
     isBusiness,
     hasValidVatId: valid
   };
+}
+
+// Deutscher Kommentar: Uebergabeart und Versandkosten fuer den Kaeufer bestimmen.
+// Die Versandkosten legt der Verkaeufer beim Inserat fest; sie gehen vollstaendig an den Verkaeufer (keine Provision darauf).
+function resolveBuyerShipping(auction: any, requested?: any, savedChoice?: any): {
+  deliveryOption: string | null;
+  method: 'pickup' | 'post' | null;
+  shippingCents: number;
+  shippingCostCents: number;
+  needsChoice: boolean;
+} {
+  const norm = (v: any): 'pickup' | 'post' | null => (v === 'pickup' ? 'pickup' : (v === 'post' || v === 'shipping') ? 'post' : null);
+  const rawCost = auction?.shipping_cost;
+  const n = rawCost === undefined || rawCost === null || rawCost === '' ? NaN : Number(rawCost);
+  const shippingCostCents = Number.isFinite(n) && n > 0 ? Math.round(n * 100) : 0;
+  const option: string | null = auction?.delivery_option || null;
+  const already = norm(auction?.delivery_method || auction?.selected_delivery);
+  let method: 'pickup' | 'post' | null = null;
+  if (isRegisteredVehicle(auction?.category, auction?.specifications) || option === 'pickup_only') method = 'pickup';
+  else if (option === 'shipping_only') method = 'post';
+  else if (option === 'both') method = norm(requested) || already || norm(savedChoice);
+  else method = already; // Deutscher Kommentar: Alte Inserate ohne delivery_option - bisheriges Verhalten (Wahl nach der Zahlung)
+  const needsChoice = option === 'both' && !method;
+  return { deliveryOption: option, method, shippingCents: method === 'post' ? shippingCostCents : 0, shippingCostCents, needsChoice };
+}
+
+// Deutscher Kommentar: Vor dem Gebot gewaehlte Uebergabeart des Nutzers (dient als Vorauswahl bei der Zahlung)
+async function getSavedDeliveryChoice(userId: string, auctionId: string): Promise<string | null> {
+  try {
+    const snap = await safeGetDoc(adminDb.collection('users').doc(userId).collection('delivery_choices').doc(auctionId));
+    return snap.exists() ? ((snap.data() || {}).choice || null) : null;
+  } catch (e) {
+    return null;
+  }
 }
 
 async function computeBuyerTotals(buyerId: string, buyerData: any, itemPriceCents: number, promoCode?: any) {
@@ -769,7 +847,7 @@ async function archiveAccountingDocument(params: {
 }): Promise<string> {
   const docRef = adminDb.collection('accounting_documents').doc(params.invoiceNo);
   const docSnap = await safeGetDoc(docRef);
-  if (docSnap.exists) {
+  if (docSnap.exists()) {
     // Deutscher Kommentar: Dokument bereits im Archiv vorhanden - unveraenderlich belassen
     return docSnap.data()?.storage_path || '';
   }
@@ -859,8 +937,19 @@ function getCustomerAddress(user: any): Stripe.AddressParam | undefined {
 }
 
 async function getOrCreateStripeCustomer(stripe: Stripe, userId: string, user: any): Promise<string | null> {
-  if (!user || !user.email) return null;
-  const email = user.email.trim();
+  if (!user) return null;
+  // Deutscher Kommentar: Fehlt die E-Mail im Profil-Dokument, wird sie aus Firebase Auth gelesen (sonst gaebe es keinen Stripe-Kunden und z. B. keine Ueberweisung)
+  let rawEmail: string = typeof user.email === 'string' ? user.email : '';
+  if (!rawEmail.trim() && userId) {
+    try {
+      const authUser = await adminAuth.getUser(userId);
+      rawEmail = authUser.email || '';
+    } catch (e: any) {
+      console.warn('[getOrCreateStripeCustomer] E-Mail aus Auth nicht lesbar:', e?.message);
+    }
+  }
+  if (!rawEmail.trim()) return null;
+  const email = rawEmail.trim();
   const name = getCustomerFullName(user);
   const phone = formatE164Phone(user.phone || user.phoneNumber || user.telephone, user.country_code || 'SI');
   const address = getCustomerAddress(user);
@@ -898,7 +987,21 @@ async function getOrCreateStripeCustomer(stripe: Stripe, userId: string, user: a
         const newCustomer = await stripe.customers.create(customerPayload);
         customerId = newCustomer.id;
       }
+    } catch (e: any) {
+      // Deutscher Kommentar: Scheitert es an Zusatzdaten (z. B. ungueltige Telefonnummer oder Adresse), zweiter Versuch nur mit E-Mail und Name
+      console.error("Error creating/linking stripe customer (full payload), retrying minimal:", e.message);
+      try {
+        const minimal: Stripe.CustomerCreateParams = { email, ...(name ? { name } : {}), metadata: customerPayload.metadata };
+        if (!customerId) {
+          const existingList = await stripe.customers.list({ email, limit: 1 });
+          customerId = existingList.data.length > 0 ? existingList.data[0].id : (await stripe.customers.create(minimal)).id;
+        }
+      } catch (e2: any) {
+        console.error("Error creating stripe customer (minimal payload):", e2.message);
+      }
+    }
 
+    try {
       if (userId && customerId) {
         await adminDb.collection('users').doc(userId).set({
           stripe_customer_id: customerId,
@@ -906,7 +1009,7 @@ async function getOrCreateStripeCustomer(stripe: Stripe, userId: string, user: a
         }, { merge: true });
       }
     } catch (e: any) {
-      console.error("Error creating/linking stripe customer:", e.message);
+      console.error("Error saving stripe customer id:", e.message);
     }
   }
 
@@ -948,7 +1051,7 @@ export async function recordSaleCompletion(auctionId: string, sellerIdOverride?:
     if (!auctionId) return;
     const auctionRef = adminDb.collection('auctions').doc(auctionId);
     const snap = await safeGetDoc(auctionRef);
-    if (!snap.exists) return;
+    if (!snap.exists()) return;
     const data = snap.data() || {};
     if (data.sold_count_recorded) return;
 
@@ -1380,6 +1483,19 @@ async function refundTransactionToBuyer(txId: string, reason: string): Promise<{
       status: reason === 'seller_no_shipment' ? 'CANCELLED' : 'REFUNDED'
     });
 
+    // Deutscher Kommentar: Auktion zentral als erstattet markieren, damit keine Zahlungsaufforderung mehr erscheint (gilt fuer alle Erstattungswege)
+    try {
+      if (tx.auction_id) {
+        await adminDb.collection('auctions').doc(tx.auction_id).update({
+          payment_status: 'refunded',
+          post_auction_status: 'refunded',
+          status: 'canceled'
+        });
+      }
+    } catch (aErr: any) {
+      console.warn('[refundTransactionToBuyer] auction update failed:', aErr?.message);
+    }
+
     const buyerId = tx.buyer_id || tx.buyerId;
     if (buyerId) {
       await recordAmlSpend({ buyerId, amountEur: -tx.amount_total, uniqueKey: 'refund_' + txId });
@@ -1619,7 +1735,11 @@ async function executeSellerBatchPayout(sellerId: string, trigger: 'manual' | 'a
     }
 
     if (includedTxs.length === 0) {
-      return { success: false, error: 'Ni izpolnjenih pogojev za izplačilo.' };
+      // Deutscher Kommentar: Freigegebene Betraege vorhanden, aber beim Zahlungspartner noch nicht verfuegbar - klare Meldung
+      if (trigger === 'manual' && availableEurCents < MIN_PAYOUT_CENTS) {
+        return { success: false, error: 'Sredstva so sproščena, vendar jih plačilni partner še poravnava. Na voljo bodo običajno 2 do 7 dni po plačilu kupca. Poskusite znova pozneje.' };
+      }
+      return { success: false, error: 'Ni sredstev za izplačilo.' };
     }
 
     if (trigger === 'manual' && totalCents < MIN_PAYOUT_CENTS) {
@@ -1740,9 +1860,7 @@ app.post("/api/seller/request-payout", async (req, res) => {
         return { ok: false, error: 'Uporabnik ne obstaja.' };
       }
       const data = uDoc.data() || {};
-      if (data.isBlocked) {
-        return { ok: false, error: 'Vaš račun je blokiran.' };
-      }
+      // Deutscher Kommentar: Auszahlungen eigener Verkaufserloese bleiben auch fuer gesperrte Nutzer (3 Strikes) moeglich
       if (!data.stripe_onboarding_complete) {
         return { ok: false, error: 'Izplačila še niso urejena.' };
       }
@@ -1861,7 +1979,7 @@ async function completePickupHandover(txRef: FirebaseFirestore.DocumentReference
         type: 'item_delivered_seller',
         recipientName: seller.first_name || seller.name || 'prodajalec',
         auctionTitle: auctionTitleText,
-        auctionImageUrl: auction?.images?.[0]?.url || auction?.images?.[0],
+        auctionImageUrl: normalizeAuctionImage(auction?.images?.[0]),
         currentPrice: tx.item_price,
         auctionUrl,
         settingsUrl: `${baseAppUrl}/?tab=settings`
@@ -2177,7 +2295,16 @@ async function finalizeAuctionPayment(params: {
       isReverseCharge = computed.isReverseCharge;
     }
 
-    const expectedTotalCents = itemCents + feeCents + vatCents;
+    // Deutscher Kommentar: Versandkosten aus den Zahlungs-Metadaten; ohne Metadaten gilt die Differenz nur dann als Versand, wenn sie genau den Inseratskosten entspricht
+    let shippingCents = meta.shipping_cents !== undefined ? Number(meta.shipping_cents) : NaN;
+    if (!Number.isFinite(shippingCents) || shippingCents < 0) {
+      const diff = amountTotalCents - (itemCents + feeCents + vatCents);
+      const listed = Number.isFinite(Number(auction.shipping_cost)) ? Math.round(Number(auction.shipping_cost) * 100) : 0;
+      shippingCents = diff > 0 && diff === listed ? diff : 0;
+    }
+    const metaDeliveryMethod: string | null = meta.delivery_method === 'pickup' ? 'pickup' : meta.delivery_method === 'post' ? 'post' : null;
+
+    const expectedTotalCents = itemCents + feeCents + vatCents + shippingCents;
     let amountMismatch = false;
     if (expectedTotalCents !== amountTotalCents) {
       amountMismatch = true;
@@ -2201,6 +2328,11 @@ async function finalizeAuctionPayment(params: {
     // Deutscher Kommentar: Liefermethode aus Auktion uebernehmen oder aus delivery_option ableiten
     let deliveryMethod = auction.delivery_method || auction.selected_delivery || null;
     let derivedMethod: string | null = null;
+    // Deutscher Kommentar: Die bei der Zahlung gewaehlte Uebergabeart hat Vorrang (sie bestimmt auch die berechneten Versandkosten)
+    if (metaDeliveryMethod && metaDeliveryMethod !== deliveryMethod) {
+      derivedMethod = metaDeliveryMethod;
+      deliveryMethod = metaDeliveryMethod;
+    }
     if (!deliveryMethod) {
       if (auction.delivery_option === 'pickup_only') {
         derivedMethod = 'pickup';
@@ -2254,9 +2386,11 @@ async function finalizeAuctionPayment(params: {
       vat_rate: vatRate,
       is_reverse_charge: isReverseCharge,
       item_price: itemPrice,
+      shipping_cost: shippingCents / 100,
+      shipping_cents: shippingCents,
       status: 'HELD_IN_ESCROW',
       payout_status: 'held',
-      seller_net_cents: itemCents,
+      seller_net_cents: itemCents + shippingCents,
       seller_stripe_account_id: sellerStripeAccountId,
       held_since: nowIso,
       delivery_method: deliveryMethod || null,
@@ -2273,7 +2407,7 @@ async function finalizeAuctionPayment(params: {
       try {
         const nAuctionSnap = await safeGetDoc(adminDb.collection('auctions').doc(auctionId));
         const nAuction: any = nAuctionSnap.exists() ? nAuctionSnap.data() : {};
-        await createNotification({
+        await createNotification({ emailed: true,
           userId: sellerId,
           type: 'shipping_required',
           auctionId,
@@ -2314,6 +2448,29 @@ async function finalizeAuctionPayment(params: {
     }
 
     await adminDb.collection('auctions').doc(auctionId).update(auctionFinalUpdate);
+
+    // Deutscher Kommentar: Sammelzahlung - alle enthaltenen Artikel als bezahlt markieren, offene Versandanfrage schliessen
+    if (auction.is_bundle === true && Array.isArray(auction.bundle_item_ids)) {
+      try {
+        const bundleBatch = adminDb.batch();
+        for (const itemId of auction.bundle_item_ids) {
+          bundleBatch.update(adminDb.collection('auctions').doc(itemId), {
+            payment_status: 'paid',
+            post_auction_status: 'paid',
+            paid_at: auctionFinalUpdate.paid_at,
+            paid_via_bundle: auctionId,
+            ...(derivedMethod ? { delivery_method: derivedMethod, selected_delivery: derivedMethod } : {})
+          });
+        }
+        bundleBatch.update(adminDb.collection('auctions').doc(auctionId), {
+          bundle_items_synced: true,
+          ...(auction.shipping_request && auction.shipping_request.status === 'open' ? { 'shipping_request.status': 'closed_paid', 'shipping_request.closed_at': auctionFinalUpdate.paid_at } : {})
+        });
+        await bundleBatch.commit();
+      } catch (bundleErr: any) {
+        console.error('[finalizeAuctionPayment] Bundle item update failed:', bundleErr?.message);
+      }
+    }
 
     await recordSaleCompletion(auctionId, sellerId);
 
@@ -2502,7 +2659,7 @@ async function finalizeAuctionPayment(params: {
             type: 'payment_success',
             recipientName: buyer.first_name || buyer.name || 'uporabnik',
             auctionTitle: auctionTitleText,
-            auctionImageUrl: auctionDataPdf?.images?.[0]?.url,
+            auctionImageUrl: normalizeAuctionImage(auctionDataPdf?.images?.[0]),
             currentPrice: transactionRecord.amount_total,
             auctionUrl,
             settingsUrl: `${baseAppUrl}/?tab=settings`,
@@ -2518,6 +2675,14 @@ async function finalizeAuctionPayment(params: {
           });
         }
 
+        // Deutscher Kommentar: Der Verkaeufer bekommt nur den Kaufvertrag (ohne Provisionsrechnung des Kaeufers)
+        let sellerContractPdf: Buffer | null = null;
+        try {
+          sellerContractPdf = await generateInvoicePDF(transactionRecord, buyerSnapshot, sellerSnapshot, auctionDataPdf, salesInvoiceNo, commissionInvoiceNo, 'sales');
+        } catch (contractErr: any) {
+          console.error('[finalizeAuctionPayment] Kaufvertrag fuer Verkaeufer konnte nicht erzeugt werden:', contractErr.message);
+        }
+
         if (seller.email && process.env.RESEND_API_KEY) {
           const auctionTitleText = auctionDataPdf?.title?.SLO || auctionDataPdf?.title?.EN || 'Predmet dražbe';
           const baseAppUrl = (process.env.APP_URL && !process.env.APP_URL.includes('drazbenik.si')) ? process.env.APP_URL : 'https://drazbe.eu';
@@ -2527,11 +2692,12 @@ async function finalizeAuctionPayment(params: {
             type: 'payment_received_seller',
             recipientName: seller.first_name || seller.name || 'prodajalec',
             auctionTitle: auctionTitleText,
-            auctionImageUrl: auctionDataPdf?.images?.[0]?.url,
+            auctionImageUrl: normalizeAuctionImage(auctionDataPdf?.images?.[0]),
             currentPrice: transactionRecord.item_price,
             auctionUrl,
             settingsUrl: `${baseAppUrl}/?tab=settings`,
-            paymentDeadline: `${SHIP_DEADLINE_DAYS} dni`
+            paymentDeadline: `${SHIP_DEADLINE_DAYS} dni`,
+            deliveryMethod: transactionRecord.delivery_method === 'pickup' ? 'pickup' : 'post'
           }));
 
           const resendClient = new Resend(process.env.RESEND_API_KEY);
@@ -2539,7 +2705,8 @@ async function finalizeAuctionPayment(params: {
             from: process.env.EMAIL_FROM || 'dražbenik.si <obvestila@drazbenik.si>',
             to: seller.email,
             subject: `Novo plačilo prejeto: ${auctionTitleText} - dražbenik.si`,
-            html: htmlContent
+            html: htmlContent,
+            ...(sellerContractPdf ? { attachments: [{ filename: `kupoprodajna_pogodba_${salesInvoiceNo}.pdf`, content: sellerContractPdf }] } : {})
           });
         }
       }
@@ -3120,6 +3287,13 @@ app.post('/api/webhook', express.raw({ type: 'application/json' }), async (req, 
         already_paid_out: alreadyPaidOut,
         created_at: nowIso
       }, { merge: true });
+      // Deutscher Kommentar: Administratoren sofort auf der Plattform und per E-Mail informieren (Frist fuer Nachweise laeuft)
+      try {
+        const txData: any = txDoc ? (txDoc.data() || {}) : {};
+        await notifyAdmins({ auctionId: txData.auction_id || '', message: `Odprt je kartični spor (chargeback, razlog: ${dispute.reason || 'neznan'}, znesek ${((dispute.amount || 0) / 100).toFixed(2).replace('.', ',')} €). Dokaze oddajte do ${dueBy || 'roka v Stripe'}. Izplačilo prodajalcu je zadržano.` });
+      } catch (nErr: any) {
+        console.warn('[webhook] Admin-Benachrichtigung zum Chargeback fehlgeschlagen:', nErr?.message);
+      }
     } catch (err: any) {
       console.error('[webhook] Error processing charge.dispute.created:', err?.message || err);
       res.status(500).json({ error: 'dispute handling failed' });
@@ -3473,7 +3647,22 @@ const reconcileBankTransfers = async () => {
   for (const doc of snapshot.docs) {
     const auctionData = doc.data();
     const sessionId = auctionData.bank_transfer_session_id;
-    if (!sessionId) continue;
+    const reconcileBuyerId = auctionData.winner_id || auctionData.winnerId || auctionData.second_winner_id || auctionData.secondWinnerId;
+    // Deutscher Kommentar: Veraltete Markierung ohne Session oder ohne Kaeufer bereinigen, statt jeden Lauf zu scheitern
+    if (!sessionId || !reconcileBuyerId) {
+      try {
+        await doc.ref.update({
+          bank_transfer_pending: false,
+          bank_transfer_session_id: FieldValue.delete(),
+          bank_transfer_cleared_at: new Date().toISOString(),
+        });
+        cancelled++;
+        console.log(`[Reconcile] Auction ${doc.id}: stale bank_transfer_pending cleared (no session or no winner).`);
+      } catch (clearErr: any) {
+        console.error(`[Reconcile] Could not clear stale flag for ${doc.id}:`, clearErr.message);
+      }
+      continue;
+    }
 
     try {
       const session = await stripe.checkout.sessions.retrieve(sessionId, { expand: ['payment_intent'] });
@@ -3482,7 +3671,7 @@ const reconcileBankTransfers = async () => {
         const piId = typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id;
         await finalizeAuctionPayment({
           auctionId: doc.id,
-          buyerId: auctionData.winner_id || auctionData.winnerId || auctionData.second_winner_id || auctionData.secondWinnerId,
+          buyerId: reconcileBuyerId,
           sellerId: auctionData.seller_id || auctionData.sellerId,
           amountTotalCents: session.amount_total || 0,
           paymentRef: piId || session.id,
@@ -3833,7 +4022,7 @@ app.post("/api/place-bid", async (req, res) => {
       (async () => {
         try {
           // Systembenachrichtigung erstellen
-          await createNotification({
+          await createNotification({ emailed: true,
             userId: outbidUserToNotify!.userId,
             type: 'outbid',
             auctionId: auction_id,
@@ -3843,8 +4032,8 @@ app.post("/api/place-bid", async (req, res) => {
           });
 
           // E-Mail nur senden, wenn der Benutzer NICHT online ist
-          const online = await isUserOnline(outbidUserToNotify!.userId);
-          if (!online) {
+          // Deutscher Kommentar: E-Mail immer senden, unabhaengig von der Aktivitaet des Nutzers
+          {
             const prevUserDoc = await safeGetDoc(adminDb.collection('users').doc(outbidUserToNotify!.userId));
             if (prevUserDoc.exists()) {
               const prevUserData = prevUserDoc.data();
@@ -3890,6 +4079,37 @@ app.post("/api/notify-outbid", async (_req, res) => {
   return res.status(410).json({ error: "Ta funkcija ni več na voljo." });
 });
 
+// POST /api/auctions/delivery-choice
+// Deutscher Kommentar: Der Bieter legt vor dem Gebot fest, ob er abholt oder Versand wuenscht (bis zur Zahlung aenderbar)
+app.post('/api/auctions/delivery-choice', async (req, res) => {
+  let userId: string;
+  try {
+    userId = await authenticateFirebaseUser(req);
+  } catch (authErr: any) {
+    return res.status(401).json({ error: authErr.message || 'Unauthorized' });
+  }
+  try {
+    const { auction_id, choice } = req.body || {};
+    const normalized = choice === 'pickup' ? 'pickup' : (choice === 'post' || choice === 'shipping') ? 'post' : null;
+    if (!auction_id || typeof auction_id !== 'string' || !normalized) {
+      return res.status(400).json({ error: 'Neveljavna izbira načina predaje.' });
+    }
+    const aDoc = await safeGetDoc(adminDb.collection('auctions').doc(auction_id));
+    if (!aDoc.exists()) return res.status(404).json({ error: 'Dražba ni najdena' });
+    const a: any = aDoc.data() || {};
+    if (a.delivery_option === 'pickup_only' && normalized !== 'pickup') return res.status(400).json({ error: 'Ta dražba omogoča samo osebni prevzem.' });
+    if (a.delivery_option === 'shipping_only' && normalized !== 'post') return res.status(400).json({ error: 'Ta dražba omogoča samo pošiljanje.' });
+    await adminDb.collection('users').doc(userId).collection('delivery_choices').doc(auction_id).set({
+      choice: normalized,
+      updated_at: new Date().toISOString()
+    }, { merge: true });
+    return res.json({ success: true, choice: normalized });
+  } catch (err: any) {
+    console.error('[delivery-choice]', err);
+    return res.status(500).json({ error: 'Izbire ni bilo mogoče shraniti.' });
+  }
+});
+
 app.post('/api/fees/preview', async (req, res) => {
   let userId: string;
   try {
@@ -3910,10 +4130,12 @@ app.post('/api/fees/preview', async (req, res) => {
 
     const { amount, auction_id } = req.body || {};
     let itemPriceCents = 0;
+    // Deutscher Kommentar: Versandangaben nur bei Vorschau fuer eine konkrete (gewonnene) Auktion
+    let shippingInfo: ReturnType<typeof resolveBuyerShipping> | null = null;
 
     if (auction_id) {
       const aDoc = await safeGetDoc(adminDb.collection('auctions').doc(auction_id));
-      if (!aDoc.exists) {
+      if (!aDoc.exists()) {
         return res.status(404).json({ error: 'Dražba ni najdena' });
       }
       const aData = aDoc.data() || {};
@@ -3923,6 +4145,7 @@ app.post('/api/fees/preview', async (req, res) => {
         return res.status(403).json({ error: 'Nimate pravic za pregled te dražbe.' });
       }
       itemPriceCents = parseAmountToCents(aData.current_price || aData.currentBid || aData.starting_price || 0);
+      shippingInfo = resolveBuyerShipping(aData, (req.body || {}).delivery_method, await getSavedDeliveryChoice(userId, auction_id));
     } else {
       itemPriceCents = parseAmountToCents(amount);
       if (itemPriceCents <= 0 || itemPriceCents > 100000000) {
@@ -3931,17 +4154,26 @@ app.post('/api/fees/preview', async (req, res) => {
     }
 
     const userDoc = await safeGetDoc(adminDb.collection('users').doc(userId));
-    const userData = userDoc.exists ? (userDoc.data() || {}) : {};
+    const userData = userDoc.exists() ? (userDoc.data() || {}) : {};
 
     // Deutscher Kommentar: Ungueltiger Aktionscode bricht die Vorschau nicht ab, der Fehler wird mitgeliefert
     const previewPromo = (req.body || {}).promo_code;
+    const withShipping = (totals: any) => shippingInfo ? {
+      ...totals,
+      deliveryOption: shippingInfo.deliveryOption,
+      deliveryMethod: shippingInfo.method,
+      needsDeliveryChoice: shippingInfo.needsChoice,
+      shippingCostCents: shippingInfo.shippingCostCents,
+      shippingCents: shippingInfo.shippingCents,
+      grandTotalCents: totals.totalCents + shippingInfo.shippingCents
+    } : totals;
     try {
       const result = await computeBuyerTotals(userId, userData, itemPriceCents, previewPromo);
-      return res.json(result);
+      return res.json(withShipping(result));
     } catch (promoErr: any) {
       if (promoErr instanceof PromoError) {
         const base = await computeBuyerTotals(userId, userData, itemPriceCents);
-        return res.json({ ...base, promoError: promoErr.message });
+        return res.json({ ...withShipping(base), promoError: promoErr.message });
       }
       throw promoErr;
     }
@@ -4026,9 +4258,7 @@ app.post("/api/create-checkout-session", async (req, res) => {
     }
 
     if (type === "auction") {
-      if (buyer?.isBlocked) {
-        return res.status(403).json({ error: "Vaš račun je začasno blokiran." });
-      }
+      // Deutscher Kommentar: Gesperrte Nutzer (3 Strikes) duerfen bereits gewonnene Auktionen weiterhin bezahlen - die Sperre gilt nur fuer neue Gebote
       try {
         await assertVerifiedUser(effectiveBuyerId, buyer);
       } catch (verErr: any) {
@@ -4060,9 +4290,35 @@ app.post("/api/create-checkout-session", async (req, res) => {
       const winnerId = auction.winner_id || auction.winnerId || auction.highest_bidder;
       const isCaseA = auction.post_auction_status === 'awaiting_payment_1st' && winnerId === userId;
       const isCaseB = auction.post_auction_status === 'offered_2nd' && auction.second_winner_id === userId;
+      // Deutscher Kommentar: Nach Annahme der zweiten Chance lautet der Status awaiting_payment_2nd - der 2. Bieter ist dann Gewinner und muss zahlen koennen
+      const isCaseC = auction.post_auction_status === 'awaiting_payment_2nd' && (winnerId === userId || auction.second_winner_id === userId);
 
-      if (!isCaseA && !isCaseB) {
+      if (!isCaseA && !isCaseB && !isCaseC) {
         return res.status(403).json({ error: "Te dražbe ne morete plačati." });
+      }
+
+      // Deutscher Kommentar: Artikel aus Paketen werden erst nach Ende des letzten Artikels bezahlt; mehrere Gewinne desselben Pakets nur gemeinsam (Sammelzahlung)
+      if (auction.merged_into && !auction.is_bundle) {
+        return res.status(409).json({ error: "Ta predmet je del skupnega plačila paketa. Plačajte celoten paket skupaj v razdelku »Moje zmage«.", code: 'PACKAGE_MERGE_REQUIRED' });
+      }
+      if (isCaseA && auction.package_id) {
+        const sibSnap = await adminDb.collection('auctions').where('package_id', '==', auction.package_id).get();
+        const nowMsPkg = Date.now();
+        const stillRunning = sibSnap.docs.some((d: any) => {
+          const x: any = d.data() || {};
+          const e = new Date(x.end_time || x.endTime || 0).getTime();
+          return x.status === 'active' && e > nowMsPkg;
+        });
+        if (stillRunning) {
+          return res.status(400).json({ error: "Plačilo je mogoče po koncu zadnje dražbe v paketu.", code: 'PACKAGE_STILL_RUNNING' });
+        }
+        const myWins = sibSnap.docs.filter((d: any) => {
+          const x: any = d.data() || {};
+          return (x.winner_id || x.winnerId) === userId && x.post_auction_status === 'awaiting_payment_1st' && x.payment_status !== 'paid';
+        });
+        if (myWins.length >= 2) {
+          return res.status(409).json({ error: "Zmagali ste več predmetov tega paketa. Plačajte jih skupaj z gumbom »Plačaj vse skupaj« v razdelku »Moje zmage«.", code: 'PACKAGE_MERGE_REQUIRED' });
+        }
       }
 
       // Deutscher Kommentar: Wenn bereits eine Bankueberweisung aktiv ist und die Frist noch laeuft
@@ -4136,7 +4392,12 @@ app.post("/api/create-checkout-session", async (req, res) => {
         if (promoErr instanceof PromoError) return res.status(400).json({ error: promoErr.message, code: 'PROMO_INVALID' });
         throw promoErr;
       }
-      finalAmountCents = buyerTotals.totalCents;
+      // Deutscher Kommentar: Versandkosten (vom Verkaeufer festgelegt) kommen zum Betrag dazu und gehen vollstaendig an den Verkaeufer
+      const shipInfo = resolveBuyerShipping(auction, (req.body || {}).delivery_method, await getSavedDeliveryChoice(userId, effectiveAuctionId));
+      if (shipInfo.needsChoice) {
+        return res.status(400).json({ error: "Izberite način predaje: osebni prevzem ali pošiljanje po pošti.", code: 'DELIVERY_CHOICE_REQUIRED' });
+      }
+      finalAmountCents = buyerTotals.totalCents + shipInfo.shippingCents;
 
       // Deutscher Kommentar: Ueber dem Kartenlimit nur Ueberweisung; bei Ueberweisung ueber dem Limit entfaellt die Einmal-Sperre
       if (!isBankTransfer && !isCardAllowed(finalAmountCents)) {
@@ -4213,6 +4474,8 @@ app.post("/api/create-checkout-session", async (req, res) => {
         reverse_charge: buyerTotals.isReverseCharge ? '1' : '0',
         tier: buyerTotals.tier,
         ...(buyerTotals.promoCode ? { promo_code: buyerTotals.promoCode, promo_discount_cents: String(buyerTotals.promoDiscountCents) } : {}),
+        ...(shipInfo.method ? { delivery_method: shipInfo.method } : {}),
+        shipping_cents: String(shipInfo.shippingCents),
         ...(isBankTransfer ? { payment_method: 'bank_transfer' } : {})
       };
 
@@ -4246,6 +4509,17 @@ app.post("/api/create-checkout-session", async (req, res) => {
             currency: currency.toLowerCase(),
             product_data: { name: `DDV ${buyerTotals.vatRate} % na provizijo` },
             unit_amount: buyerTotals.vatCents,
+          },
+          quantity: 1,
+        });
+      }
+
+      if (shipInfo.shippingCents > 0) {
+        lineItems.push({
+          price_data: {
+            currency: currency.toLowerCase(),
+            product_data: { name: 'Poštnina (pripada prodajalcu)' },
+            unit_amount: shipInfo.shippingCents,
           },
           quantity: 1,
         });
@@ -4361,8 +4635,17 @@ app.post("/api/create-checkout-session", async (req, res) => {
       };
     }
 
+    // Deutscher Kommentar: Plattform rechnet ausschliesslich in EUR - Stripe Adaptive Pricing (Fremdwaehrung mit Umrechnungsaufschlag) abschalten
+    sessionParams.adaptive_pricing = { enabled: false };
+
     if (effectiveBuyerId) {
       sessionParams.client_reference_id = effectiveBuyerId;
+    }
+
+    if (isBankTransfer && !stripeCustomerId) {
+      // Deutscher Kommentar: Ueberweisung braucht zwingend einen Stripe-Kunden
+      console.error('[create-checkout-session] Kein Stripe-Kunde fuer Ueberweisung', { userId: effectiveBuyerId, hasBuyer: !!buyer, hasEmail: !!buyer?.email });
+      return res.status(400).json({ error: "Bančnega nakazila trenutno ni mogoče pripraviti, ker v vašem profilu manjkajo ali niso veljavni kontaktni podatki (e-pošta, telefon ali naslov). Preverite jih v nastavitvah ali plačajte s kartico.", code: 'CUSTOMER_REQUIRED' });
     }
 
     if (stripeCustomerId) {
@@ -4426,6 +4709,15 @@ app.post("/api/create-checkout-session", async (req, res) => {
         console.log(`[Checkout] Auction ${effectiveAuctionId} updated to bank_transfer_pending: true and added user ${userId} to auctions_private/bank_transfer_used_by`);
       } catch (aucErr: any) {
         console.error('Error updating auction for bank transfer:', aucErr.message);
+      }
+    }
+
+    // Deutscher Kommentar: Letzte Checkout-Session merken, damit sie bei geaenderten Versandkosten ungueltig gemacht werden kann
+    if (type === 'auction' && effectiveAuctionId && !isBankTransfer) {
+      try {
+        await adminDb.collection('auctions').doc(effectiveAuctionId).set({ last_checkout_session_id: session.id }, { merge: true });
+      } catch (sidErr: any) {
+        console.warn('Could not store last_checkout_session_id:', sidErr?.message);
       }
     }
 
@@ -4541,6 +4833,10 @@ app.get("/api/checkout/bank-transfer-instructions", async (req, res) => {
     const url = paymentIntent?.next_action?.display_bank_transfer_instructions?.hosted_instructions_url;
 
     if (!url) {
+      // Deutscher Kommentar: Sitzung noch nicht bestaetigt - Kaeufer zur gehosteten Seite zurueckfuehren, damit die Anweisungen erzeugt werden
+      if ((session as any).status === 'open' && (session as any).url) {
+        return res.json({ url: (session as any).url, resume: true });
+      }
       return res.status(404).json({ error: 'Navodila za nakazilo trenutno niso na voljo.' });
     }
 
@@ -4670,7 +4966,8 @@ app.post("/api/confirm-checkout-session", async (req, res) => {
             userId: targetUserId,
             packageId: packageId,
             amountTotal: subAmt,
-            sourceId: session.id,
+            // Deutscher Kommentar: gleiche Quelle wie der Webhook (PaymentIntent-ID), sonst entsteht eine doppelte Rechnung
+            sourceId: (typeof (session as any).payment_intent === 'string' ? (session as any).payment_intent : (session as any).payment_intent?.id) || session.id,
             paymentMethod: 'Spletno plačilo / Kartica',
             periodStart: now,
             periodEnd: validUntil
@@ -4765,9 +5062,7 @@ app.post("/api/create-payment-intent", async (req, res) => {
       buyer = buyerDoc.data();
       stripeCustomerId = await getOrCreateStripeCustomer(stripe, userId, buyer);
     }
-    if (buyer?.isBlocked) {
-      return res.status(403).json({ error: "Vaš račun je začasno blokiran." });
-    }
+    // Deutscher Kommentar: Gesperrte Nutzer (3 Strikes) duerfen bereits gewonnene Auktionen weiterhin bezahlen - die Sperre gilt nur fuer neue Gebote
     try {
       await assertVerifiedUser(userId, buyer);
     } catch (verErr: any) {
@@ -4787,8 +5082,10 @@ app.post("/api/create-payment-intent", async (req, res) => {
     const winnerId = auction.winner_id || auction.winnerId || auction.highest_bidder;
     const isCaseA = auction.post_auction_status === 'awaiting_payment_1st' && winnerId === userId;
     const isCaseB = auction.post_auction_status === 'offered_2nd' && auction.second_winner_id === userId;
+      // Deutscher Kommentar: Nach Annahme der zweiten Chance lautet der Status awaiting_payment_2nd - der 2. Bieter ist dann Gewinner und muss zahlen koennen
+      const isCaseC = auction.post_auction_status === 'awaiting_payment_2nd' && (winnerId === userId || auction.second_winner_id === userId);
 
-    if (!isCaseA && !isCaseB) {
+    if (!isCaseA && !isCaseB && !isCaseC) {
       return res.status(403).json({ error: "Te dražbe ne morete plačati." });
     }
 
@@ -4813,7 +5110,11 @@ app.post("/api/create-payment-intent", async (req, res) => {
       if (promoErr instanceof PromoError) return res.status(400).json({ error: promoErr.message, code: 'PROMO_INVALID' });
       throw promoErr;
     }
-    const finalAmountCents = buyerTotals.totalCents;
+    const shipInfoPi = resolveBuyerShipping(auction, (req.body || {}).delivery_method, await getSavedDeliveryChoice(userId, effectiveAuctionId));
+    if (shipInfoPi.needsChoice) {
+      return res.status(400).json({ error: "Izberite način predaje: osebni prevzem ali pošiljanje po pošti.", code: 'DELIVERY_CHOICE_REQUIRED' });
+    }
+    const finalAmountCents = buyerTotals.totalCents + shipInfoPi.shippingCents;
 
     // Deutscher Kommentar: Ueber dem Kartenlimit keine Kartenzahlung ueber den Payment Intent
     if (!isCardAllowed(finalAmountCents)) {
@@ -4871,7 +5172,9 @@ app.post("/api/create-payment-intent", async (req, res) => {
         vat_rate: String(buyerTotals.vatRate),
         reverse_charge: buyerTotals.isReverseCharge ? '1' : '0',
         tier: buyerTotals.tier,
-        ...(buyerTotals.promoCode ? { promo_code: buyerTotals.promoCode, promo_discount_cents: String(buyerTotals.promoDiscountCents) } : {})
+        ...(buyerTotals.promoCode ? { promo_code: buyerTotals.promoCode, promo_discount_cents: String(buyerTotals.promoDiscountCents) } : {}),
+        ...(shipInfoPi.method ? { delivery_method: shipInfoPi.method } : {}),
+        shipping_cents: String(shipInfoPi.shippingCents)
       }
     };
 
@@ -4926,11 +5229,9 @@ app.post("/api/stripe-account-session", async (req, res) => {
 
   try {
     const userDoc = await safeGetDoc(adminDb.collection('users').doc(userId));
-    const userData = userDoc.exists ? (userDoc.data() || {}) : {};
+    const userData = userDoc.exists() ? (userDoc.data() || {}) : {};
 
-    if (userData.isBlocked) {
-      return res.status(403).json({ error: "Vaš račun je začasno blokiran." });
-    }
+    // Deutscher Kommentar: Gesperrte Nutzer (3 Strikes) duerfen bereits gewonnene Auktionen weiterhin bezahlen - die Sperre gilt nur fuer neue Gebote
 
     try {
       await assertVerifiedUser(userId, userData);
@@ -5071,11 +5372,21 @@ app.get("/api/seller/payouts", async (req, res) => {
   }
 
   try {
-    const txSnap = await adminDb.collection('transactions')
-      .where('seller_id', '==', uid)
-      .orderBy('held_since', 'desc')
-      .limit(20)
-      .get();
+    // Deutscher Kommentar: Faellt der zusammengesetzte Index (seller_id, held_since) aus, wird ohne Index abgefragt und im Speicher sortiert
+    let txSnap: any;
+    try {
+      txSnap = await adminDb.collection('transactions')
+        .where('seller_id', '==', uid)
+        .orderBy('held_since', 'desc')
+        .limit(20)
+        .get();
+    } catch (idxErr: any) {
+      if (idxErr?.code !== 9 && !/index/i.test(idxErr?.message || '')) throw idxErr;
+      console.warn('[seller/payouts] Index fehlt, Fallback ohne Index:', idxErr.message?.slice(0, 80));
+      const all = await adminDb.collection('transactions').where('seller_id', '==', uid).limit(500).get();
+      const sorted = all.docs.slice().sort((a: any, b: any) => String(b.data()?.held_since || b.data()?.created_at || '').localeCompare(String(a.data()?.held_since || a.data()?.created_at || ''))).slice(0, 20);
+      txSnap = { docs: sorted };
+    }
 
     const payouts = [];
     for (const doc of txSnap.docs) {
@@ -5211,6 +5522,9 @@ app.get("/api/seller/balance", async (req, res) => {
       inTransitCents,
       escrowCents,
       releasableCents,
+      // Deutscher Kommentar: Tatsaechlich auszahlbar = freigegeben UND beim Zahlungspartner bereits verfuegbar; Rest wird noch abgerechnet
+      payableCents: Math.max(0, Math.min(releasableCents, availableCents)),
+      settlingCents: Math.max(0, releasableCents - Math.max(0, availableCents)),
       paidOutCents,
       paidOutCount,
       currency: 'eur',
@@ -5263,6 +5577,7 @@ app.post("/api/create-subscription-checkout", async (req, res) => {
     }
 
     const session = await stripe.checkout.sessions.create({
+      adaptive_pricing: { enabled: false },
       customer: customerId,
       customer_update: { name: 'auto', address: 'auto' },
       payment_method_types: ['card'],
@@ -5440,7 +5755,8 @@ app.post("/api/sync-user-subscription", async (req, res) => {
         userId: targetUserId,
         packageId: tier,
         amountTotal: subAmtSession,
-        sourceId: matchingSession.id,
+        // Deutscher Kommentar: gleiche Quelle wie der Webhook (PaymentIntent-ID), sonst entsteht eine doppelte Rechnung
+        sourceId: (typeof (matchingSession as any).payment_intent === 'string' ? (matchingSession as any).payment_intent : (matchingSession as any).payment_intent?.id) || matchingSession.id,
         paymentMethod: 'Spletno plačilo / Kartica',
         periodStart: paidDate,
         periodEnd: validUntil
@@ -6256,6 +6572,7 @@ app.post("/api/auctions/create", async (req, res) => {
 
     // Deutscher Kommentar: Eine vom Client gewaehlte ID darf nie eine fremde oder bereits laufende Auktion ueberschreiben
     let newDocRef = adminDb.collection('auctions').doc();
+    let republishCleanupId: string | null = null;
     if (typeof itemData.id === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(itemData.id)) {
       const wanted = adminDb.collection('auctions').doc(itemData.id);
       const existing = await safeGetDoc(wanted);
@@ -6263,7 +6580,30 @@ app.post("/api/auctions/create", async (req, res) => {
         const ex: any = existing.data();
         const sameOwnerUntouched = (ex.seller_id === userId) && !(Number(ex.bid_count) > 0) && !ex.winner_id && !ex.post_auction_status;
         if (!sameOwnerUntouched) {
-          return res.status(409).json({ error: "Dražba s tem ID-jem že obstaja." });
+          // Deutscher Kommentar: Eigene, beendete und nicht bezahlte Auktion darf bearbeitet neu veroeffentlicht werden (gleiche Regeln wie /api/auctions/republish)
+          if (ex.seller_id !== userId) {
+            return res.status(409).json({ error: "Dražba s tem ID-jem že obstaja." });
+          }
+          await finalizeAuction(itemData.id).catch(() => null);
+          const fresh: any = (await safeGetDoc(wanted)).data() || ex;
+          const rawEnd = fresh.end_time || fresh.endTime;
+          const ended = (rawEnd && new Date(rawEnd).getTime() <= Date.now()) || fresh.status !== 'active';
+          if (!ended) {
+            return res.status(409).json({ error: "Dražba je še aktivna in je ni mogoče ponovno objaviti." });
+          }
+          if (fresh.payment_status === 'paid' || fresh.post_auction_status === 'paid') {
+            return res.status(400).json({ error: "Plačane dražbe ni mogoče ponovno objaviti." });
+          }
+          const pasNow = fresh.post_auction_status;
+          if (['awaiting_payment_1st', 'pending_payment', 'awaiting_payment', 'awaiting_payment_2nd'].includes(pasNow)) {
+            const dl = fresh.payment_deadline ? new Date(fresh.payment_deadline).getTime() : 0;
+            if (dl > Date.now()) return res.status(400).json({ error: "Dražbe ni mogoče ponovno objaviti, dokler teče rok za plačilo." });
+          }
+          if (pasNow === 'offered_2nd') {
+            const dl = fresh.second_chance_deadline ? new Date(fresh.second_chance_deadline).getTime() : 0;
+            if (dl > Date.now()) return res.status(400).json({ error: "Dražbe ni mogoče ponovno objaviti, dokler teče rok za sprejem druge možnosti." });
+          }
+          republishCleanupId = itemData.id;
         }
       }
       newDocRef = wanted;
@@ -6281,6 +6621,24 @@ app.post("/api/auctions/create", async (req, res) => {
       post_auction_status: null,
       created_at: new Date().toISOString()
     });
+
+    // Deutscher Kommentar: Bei erneuter Veroeffentlichung alte Gebote und private Gebotsdaten entfernen (wie /api/auctions/republish)
+    if (republishCleanupId) {
+      try { await adminDb.collection('auctions_private').doc(republishCleanupId).delete(); } catch (e: any) { console.warn('[auctions/create] private cleanup failed:', e?.message); }
+      try {
+        const bidsRef = adminDb.collection('auctions').doc(republishCleanupId).collection('bids');
+        if (typeof (adminDb as any).recursiveDelete === 'function') {
+          await (adminDb as any).recursiveDelete(bidsRef);
+        } else {
+          const bSnap = await bidsRef.get();
+          if (!bSnap.empty) {
+            const batch = adminDb.batch();
+            bSnap.docs.forEach((d: any) => batch.delete(d.ref));
+            await batch.commit();
+          }
+        }
+      } catch (e: any) { console.warn('[auctions/create] bids cleanup failed:', e?.message); }
+    }
 
     // Deutscher Kommentar: Bonus-Inserat erst nach erfolgreichem Speichern verbrauchen
     if (useListingCredit) {
@@ -6331,7 +6689,7 @@ const handleProcessShippingDeadlines = async (req: express.Request, res: express
             const rAuction: any = rAuctionSnap.exists() ? rAuctionSnap.data() : {};
             const rTitle = rAuction?.title?.SLO || 'Predmet dražbe';
             const deadlineTxt = new Date(deadline).toLocaleDateString('sl-SI', { day: 'numeric', month: 'numeric', year: 'numeric', timeZone: 'Europe/Ljubljana' });
-            await createNotification({
+            await createNotification({ emailed: true,
               userId: tx.seller_id,
               type: 'shipping_reminder',
               auctionId: tx.auction_id,
@@ -6349,7 +6707,7 @@ const handleProcessShippingDeadlines = async (req: express.Request, res: express
                 type: 'shipping_reminder_seller',
                 recipientName: rSeller.first_name || rSeller.name || 'prodajalec',
                 auctionTitle: rTitle,
-                auctionImageUrl: rAuction?.images?.[0]?.url || rAuction?.images?.[0],
+                auctionImageUrl: normalizeAuctionImage(rAuction?.images?.[0]),
                 currentPrice: tx.item_price,
                 auctionUrl: `${baseAppUrl}/?drazba=${tx.auction_id}`,
                 settingsUrl: `${baseAppUrl}/?tab=settings`,
@@ -6413,7 +6771,7 @@ const handleProcessShippingDeadlines = async (req: express.Request, res: express
                   sellerName: seller.first_name || seller.name,
                   auctionId: tx.auction_id,
                   auctionTitle: auction?.title?.SLO || 'Predmet dražbe',
-                  auctionImageUrl: auction?.images?.[0]?.url || auction?.images?.[0],
+                  auctionImageUrl: normalizeAuctionImage(auction?.images?.[0]),
                   totalAmount: Number(tx.amount_total || tx.amount || 0)
                 });
                 
@@ -6833,7 +7191,7 @@ app.post("/api/orders/:id/mark-as-shipped", async (req, res) => {
     try {
       const nAuctionSnap = await safeGetDoc(adminDb.collection('auctions').doc(tx.auction_id));
       const nAuction: any = nAuctionSnap.exists() ? nAuctionSnap.data() : {};
-      await createNotification({
+      await createNotification({ emailed: true,
         userId: tx.buyer_id,
         type: 'item_shipped',
         auctionId: tx.auction_id,
@@ -6862,7 +7220,7 @@ app.post("/api/orders/:id/mark-as-shipped", async (req, res) => {
           type: 'item_shipped_buyer',
           recipientName: buyer.first_name || buyer.name || 'kupec',
           auctionTitle: auctionTitleText,
-          auctionImageUrl: auction?.images?.[0]?.url || auction?.images?.[0],
+          auctionImageUrl: normalizeAuctionImage(auction?.images?.[0]),
           currentPrice: tx.item_price,
           auctionUrl,
           settingsUrl: `${baseAppUrl}/?tab=settings`,
@@ -7011,11 +7369,17 @@ const handleProcessEscrowCompletions = async (req: express.Request, res: express
 
     // (d) Deutscher Kommentar: Transaktionen im Status 'payout_pending', die aelter als 15 Minuten sind, ueberpruefen und loesen
     const fifteenMinAgoIso = new Date(Date.now() - 15 * 60 * 1000).toISOString();
-    const pendingSnap = await safeGetDocs(
+    let pendingSnap = await safeGetDocs(
       adminDb.collection('transactions')
         .where('payout_status', '==', 'payout_pending')
         .where('payout_pending_at', '<=', fifteenMinAgoIso)
     );
+    if (pendingSnap.empty) {
+      // Deutscher Kommentar: Fallback ohne zusammengesetzten Index - nur Gleichheitsfilter, Zeitgrenze im Speicher
+      const eqSnap = await safeGetDocs(adminDb.collection('transactions').where('payout_status', '==', 'payout_pending').limit(200));
+      const filtered = eqSnap.docs.filter((d: any) => String(d.data()?.payout_pending_at || '') <= fifteenMinAgoIso);
+      pendingSnap = { empty: filtered.length === 0, size: filtered.length, docs: filtered };
+    }
 
     if (!pendingSnap.empty) {
       const pendingByBatch: Record<string, { sellerId: string; docs: any[] }> = {};
@@ -7150,7 +7514,7 @@ const handleProcessEscrowCompletions = async (req: express.Request, res: express
             type: 'item_delivered_buyer',
             recipientName: buyer.first_name || buyer.name || 'kupec',
             auctionTitle: auctionTitleText,
-            auctionImageUrl: auction?.images?.[0]?.url || auction?.images?.[0],
+            auctionImageUrl: normalizeAuctionImage(auction?.images?.[0]),
             currentPrice: tx.item_price,
             auctionUrl: `${baseAppUrl}/?drazba=${tx.auction_id}`,
             settingsUrl: `${baseAppUrl}/?tab=settings`
@@ -7199,6 +7563,131 @@ function parseEvidencePhotos(raw: any, max: number): { ok: true; items: Array<{ 
   return { ok: true, items };
 }
 
+// Deutscher Kommentar: Zustand einer Reklamation aus der Transaktion ableiten (fuer Karten und Status-Fenster von Kaeufer und Verkaeufer)
+function deriveDisputeState(tx: any): null | {
+  state: 'awaiting_seller_proof' | 'under_review' | 'info_requested' | 'resolved_refund' | 'resolved_seller';
+  kind: string;
+  opened_at: string | null;
+  proof_until: string | null;
+  seller_proof_at: string | null;
+  info_target: string | null;
+  refund_reason: string | null;
+} {
+  if (!tx || !tx.dispute_opened_at) return null;
+  const kind = tx.dispute_kind || 'other';
+  const base = {
+    kind,
+    opened_at: tx.dispute_opened_at || null,
+    proof_until: tx.proof_requested_until || null,
+    seller_proof_at: tx.seller_proof_at || null,
+    info_target: tx.dispute_info_open ? (tx.dispute_info_target || null) : null,
+    refund_reason: tx.admin_dispute_decision === 'refund_buyer' ? 'admin' : (tx.refund_reason || null)
+  };
+  const status = String(tx.status || '').toUpperCase();
+  if (status === 'DISPUTED') {
+    if (tx.dispute_info_open) return { state: 'info_requested', ...base };
+    if (kind === 'not_received' && !tx.seller_proof_at) return { state: 'awaiting_seller_proof', ...base };
+    return { state: 'under_review', ...base };
+  }
+  const refunded = status === 'REFUNDED' || status === 'CANCELLED' || tx.payout_status === 'refunded' || tx.admin_dispute_decision === 'refund_buyer';
+  return { state: refunded ? 'resolved_refund' : 'resolved_seller', ...base };
+}
+
+const SUPPORT_SENDER_ID = 'platform';
+const supportConversationId = (auctionId: string, userId: string) => `support_${auctionId}_${userId}`;
+
+// Deutscher Kommentar: Nachricht im Support-Gespraech (Plattform <-> Nutzer) speichern; erscheint im normalen Chat des Nutzers unter dem Namen der Plattform
+async function writeSupportMessage(opts: { auctionId: string; userId: string; content: string; fromPlatform: boolean; imageUrl?: string }) {
+  const { auctionId, userId, content, fromPlatform, imageUrl } = opts;
+  const nowIso = new Date().toISOString();
+  const conversationId = supportConversationId(auctionId, userId);
+  const batch = adminDb.batch();
+  const msgRef = adminDb.collection('messages').doc();
+  const convRef = adminDb.collection('conversations').doc(conversationId);
+  const senderId = fromPlatform ? SUPPORT_SENDER_ID : userId;
+  const recipientId = fromPlatform ? userId : SUPPORT_SENDER_ID;
+  const msgData: any = {
+    conversation_id: conversationId,
+    auction_id: auctionId,
+    sender_id: senderId,
+    recipient_id: recipientId,
+    participants: [userId, SUPPORT_SENDER_ID],
+    content,
+    is_read: false,
+    created_at: nowIso
+  };
+  if (imageUrl) msgData.image_url = imageUrl;
+  batch.set(msgRef, msgData);
+  batch.set(convRef, {
+    id: conversationId,
+    kind: 'support',
+    auction_id: auctionId,
+    support_user_id: userId,
+    participant_one: SUPPORT_SENDER_ID,
+    participant_two: userId,
+    participants: [userId, SUPPORT_SENDER_ID],
+    last_message: content ? content.substring(0, 200) : '[Slika]',
+    last_message_at: nowIso,
+    updated_at: nowIso,
+    unread_counts: { [recipientId]: FieldValue.increment(1) }
+  }, { merge: true });
+  await batch.commit();
+  return { id: msgRef.id, created_at: nowIso, conversationId };
+}
+
+// GET /api/orders/my-dispute-states
+// Deutscher Kommentar: Reklamationszustaende aller eigenen Transaktionen (als Kaeufer und Verkaeufer), damit Hinweise direkt auf der Auktionskarte stehen
+app.get("/api/orders/my-dispute-states", async (req, res) => {
+  let userId: string;
+  try {
+    userId = await authenticateFirebaseUser(req);
+  } catch (authErr: any) {
+    return res.status(401).json({ error: authErr.message || 'Unauthorized' });
+  }
+  try {
+    const [asBuyer, asSeller] = await Promise.all([
+      safeGetDocs(adminDb.collection('transactions').where('buyer_id', '==', userId)),
+      safeGetDocs(adminDb.collection('transactions').where('seller_id', '==', userId))
+    ]);
+    const states: Record<string, any> = {};
+    const add = (docs: any[], role: 'buyer' | 'seller') => {
+      for (const d of docs) {
+        const tx: any = d.data() || {};
+        const st = deriveDisputeState(tx);
+        if (!st || !tx.auction_id) continue;
+        states[tx.auction_id] = { ...st, role, tx_id: d.id };
+      }
+    };
+    add(asBuyer.docs, 'buyer');
+    add(asSeller.docs, 'seller');
+    return res.json({ states });
+  } catch (err: any) {
+    console.error('[my-dispute-states]', err);
+    return res.status(500).json({ error: 'Stanja pritožb ni bilo mogoče naložiti.' });
+  }
+});
+
+// Deutscher Kommentar: Vollstaendige Momentaufnahme der veroeffentlichten Auktion fuer die Pruefung durch den Admin
+function buildListingSnapshot(auction: any) {
+  const text = (v: any) => (v && typeof v === 'object' ? (v.SLO || v.EN || v.DE || '') : (v || ''));
+  const imgs = (Array.isArray(auction?.images) ? auction.images : []).map((x: any) => normalizeAuctionImage(x)).filter(Boolean);
+  return {
+    title: String(text(auction?.title)).slice(0, 300),
+    description: String(text(auction?.description)).slice(0, 5000),
+    images: imgs.slice(0, 20),
+    specifications: auction?.specifications && typeof auction.specifications === 'object' ? auction.specifications : {},
+    category: String(text(auction?.category)).slice(0, 100),
+    condition: String(text(auction?.condition)).slice(0, 100),
+    delivery_option: auction?.delivery_option || null,
+    shipping_cost: auction?.shipping_cost ?? null,
+    price: Number(auction?.current_price ?? auction?.currentBid ?? 0),
+    location: String(text(auction?.location)).slice(0, 200),
+    is_bundle: auction?.is_bundle === true,
+    bundle_items: Array.isArray(auction?.bundle_items) ? auction.bundle_items.slice(0, 50) : null,
+    captured_at: new Date().toISOString()
+  };
+}
+
 app.post("/api/orders/:id/open-dispute", async (req, res) => {
   // Nutzer-ID ausschliesslich aus dem verifizierten Token
   let userId: string;
@@ -7211,7 +7700,7 @@ app.post("/api/orders/:id/open-dispute", async (req, res) => {
   try {
     const { id } = req.params;
     const { reason, kind } = req.body || {};
-    const disputeKind = kind === 'not_received' ? 'not_received' : 'other';
+    const disputeKind = kind === 'not_received' ? 'not_received' : kind === 'damaged' ? 'damaged' : 'other';
 
     if (typeof reason !== 'string' || reason.trim().length < 10 || reason.trim().length > 1000) {
       return res.status(400).json({ error: "Razlog za spor mora vsebovati med 10 in 1000 znakov." });
@@ -7222,7 +7711,7 @@ app.post("/api/orders/:id/open-dispute", async (req, res) => {
     const photoParse = parseEvidencePhotos((req.body || {}).photos, 5);
     if (photoParse.ok === false) return res.status(400).json({ error: photoParse.error });
     const evidencePhotos = photoParse.items;
-    if (disputeKind === 'other') {
+    if (disputeKind === 'other' || disputeKind === 'damaged') {
       if (difference.length < 10 || difference.length > 1500) {
         return res.status(400).json({ error: "Opišite, v čem se predmet razlikuje od opisa v oglasu (10 do 1500 znakov)." });
       }
@@ -7251,8 +7740,8 @@ app.post("/api/orders/:id/open-dispute", async (req, res) => {
     }
     // Deutscher Kommentar: Bei persoenlicher Abholung ist ein Streit schon vor der Uebergabe moeglich (nur Kategorie "andere Problem")
     const isPickupHeld = tx.status === 'HELD_IN_ESCROW' && tx.delivery_method === 'pickup';
-    if (isPickupHeld && disputeKind !== 'other') {
-      return res.status(400).json({ error: "Pri osebnem prevzemu izberite »Druga težava« in opišite razliko od oglasa." });
+    if (isPickupHeld && disputeKind === 'not_received') {
+      return res.status(400).json({ error: "Pri osebnem prevzemu izberite »Poškodovan ali neustrezen predmet« oziroma »Druga težava« in opišite razliko od oglasa." });
     }
     if (tx.status !== 'SHIPPED' && tx.status !== 'DELIVERED' && !isPickupHeld) {
       return res.status(400).json({ error: "Spor lahko odprete samo po tem, ko je izdelek poslan ali dostavljen." });
@@ -7263,6 +7752,14 @@ app.post("/api/orders/:id/open-dispute", async (req, res) => {
 
     const nowIso = new Date().toISOString();
     const isCrossBorder = (tx.buyer_snapshot?.country_code || 'SI') !== 'SI' || (tx.seller_snapshot?.country_code || 'SI') !== 'SI';
+
+    // Deutscher Kommentar: Meldung "beschaedigt/nicht wie beschrieben" ab Versand bis max. 14 Tage danach (Abholung: bis zur PIN-Freigabe)
+    if (disputeKind === 'damaged' && !isPickupHeld && tx.shipped_at) {
+      const lastDay = new Date(tx.shipped_at).getTime() + 14 * 86400000;
+      if (Date.now() > lastDay) {
+        return res.status(400).json({ error: "Rok za prijavo poškodovanega ali neustreznega predmeta (14 dni od odpreme) je potekel." });
+      }
+    }
 
     // Deutscher Kommentar: "Nicht angekommen" erst nach angemessener Zustellzeit moeglich
     if (disputeKind === 'not_received' && tx.status === 'SHIPPED' && tx.shipped_at) {
@@ -7301,9 +7798,17 @@ app.post("/api/orders/:id/open-dispute", async (req, res) => {
     // Deutscher Kommentar: Die aktuelle Meldung ist in den 180-Tage-Zahlen noch nicht enthalten
     const suspiciousBuyer = buyerStats.not_received_180d + (disputeKind === 'not_received' ? 1 : 0) >= SUSPICIOUS_REPORTS_180D;
 
+    let listingSnapshot: any = null;
+    if (disputeKind === 'damaged' || disputeKind === 'other') {
+      try {
+        const aSnap = await safeGetDoc(adminDb.collection('auctions').doc(tx.auction_id));
+        listingSnapshot = aSnap.exists() ? buildListingSnapshot(aSnap.data()) : null;
+      } catch (snapErr: any) { console.warn('[open-dispute] listing snapshot failed:', snapErr?.message); }
+    }
     await adminDb.collection('disputes').add({
       order_id: id,
       opened_by_user_id: userId,
+      listing_snapshot: listingSnapshot,
       reason: trimmedReason,
       kind: disputeKind,
       difference: difference || null,
@@ -7325,6 +7830,16 @@ app.post("/api/orders/:id/open-dispute", async (req, res) => {
       });
     }
 
+    if (disputeKind === 'damaged') {
+      await notifyAdmins({
+        auctionId: tx.auction_id,
+        type: 'item_damaged',
+        message: `Kupec prijavlja POŠKODOVAN ali NEUSTREZEN predmet (naročilo ${txRef.id}, ${tx.delivery_method === 'pickup' ? 'osebni prevzem' : 'pošiljanje'}). Težava: ${trimmedReason.slice(0, 300)} | Razlika od oglasa: ${difference.slice(0, 300)} | Fotografij: ${evidencePaths.length}. Dokazi in celoten objavljeni oglas so na kartici spora (Administracija → Pritožbe).`
+      });
+    } else {
+      await notifyAdmins({ auctionId: tx.auction_id, message: disputeKind === 'not_received' ? 'Kupec je prijavil, da pošiljka ni prispela. Odprta je nova pritožba.' : 'Kupec je odprl nov spor glede naročila.' });
+    }
+
     // Deutscher Kommentar: Verkaeufer informieren (Plattform + E-Mail), Pflicht zum Nachweis bei Sendungen mit Tracking
     try {
       const auctionSnap = await safeGetDoc(adminDb.collection('auctions').doc(tx.auction_id));
@@ -7332,7 +7847,7 @@ app.post("/api/orders/:id/open-dispute", async (req, res) => {
       const title = auction?.title?.SLO || 'Predmet dražbe';
       const untracked = tx.shipping_type === 'untracked';
       const autoRefund = false;
-      await createNotification({
+      await createNotification({ emailed: true,
         userId: tx.seller_id,
         type: 'shipping_dispute',
         auctionId: tx.auction_id,
@@ -7341,7 +7856,9 @@ app.post("/api/orders/:id/open-dispute", async (req, res) => {
         price: Number(tx.item_price || 0),
         message: disputeKind === 'not_received'
             ? `Kupec je prijavil, da pošiljka ni prispela. V ${SELLER_PROOF_HOURS} urah oddajte dokaz o oddaji pošiljke.`
-            : 'Kupec je odprl spor glede naročila. Odgovorite v Prodanih dražbah.',
+            : disputeKind === 'damaged'
+              ? 'Kupec prijavlja, da je predmet poškodovan ali ne ustreza opisu (priložene so fotografije). Odgovorite v Prodanih dražbah; o sporu odloči upravljavec.'
+              : 'Kupec je odprl spor glede naročila. Odgovorite v Prodanih dražbah.',
         target: 'sold'
       });
       const sellerSnap = await safeGetDoc(adminDb.collection('users').doc(tx.seller_id));
@@ -7351,7 +7868,7 @@ app.post("/api/orders/:id/open-dispute", async (req, res) => {
           type: 'shipping_dispute_seller',
           recipientName: seller.first_name || seller.name || 'prodajalec',
           auctionTitle: title,
-          auctionImageUrl: auction?.images?.[0]?.url || auction?.images?.[0],
+          auctionImageUrl: normalizeAuctionImage(auction?.images?.[0]),
           currentPrice: Number(tx.item_price || 0),
           auctionUrl: `${getBaseAppUrl()}/?drazba=${tx.auction_id}`,
         });
@@ -7431,6 +7948,24 @@ app.post("/api/orders/:id/submit-shipping-proof", async (req, res) => {
       photo_count: photoPaths.length,
       created_at: new Date().toISOString()
     });
+    await notifyAdmins({ auctionId: tx.auction_id, message: `Prodajalec je oddal dokaz o oddaji pošiljke (${photoPaths.length} fotografij). Pritožba čaka na vašo odločitev.` });
+    // Deutscher Kommentar: Kaeufer auf der Seite informieren, dass der Verkaeufer den Nachweis eingereicht hat
+    try {
+      const aSnapP = await safeGetDoc(adminDb.collection('auctions').doc(tx.auction_id));
+      const aP: any = aSnapP.exists() ? (aSnapP.data() || {}) : {};
+      await createNotification({
+        userId: tx.buyer_id,
+        type: 'dispute_update',
+        auctionId: tx.auction_id,
+        auctionTitle: aP?.title?.SLO || 'Predmet dražbe',
+        imageUrl: normalizeAuctionImage(aP?.images?.[0]) || '',
+        price: Number(tx.item_price || 0),
+        message: 'Prodajalec je oddal dokaz o oddaji pošiljke. Pritožbo zdaj pregleduje naša ekipa.',
+        target: 'winnings'
+      });
+    } catch (nErr: any) {
+      console.warn('[submit-shipping-proof] buyer notification failed:', nErr?.message);
+    }
     res.json({ success: true, message: "Dokaz je oddan. Spor bomo obravnavali." });
   } catch (e: any) {
     console.error(e);
@@ -7492,8 +8027,11 @@ function getAppBaseUrl(_req?: express.Request): string {
   return process.env.APP_URL || 'https://drazbe.eu';
 }
 
+// Deutscher Kommentar: E-Mail-Wechsel mit eigenem Token (10 Min. gueltig); erst nach Bestaetigung wird Auth + Profil geaendert
+const EMAIL_CHANGE_TTL_MS = 10 * 60 * 1000;
+const hashEmailChangeToken = (token: string) => crypto.createHash('sha256').update(token).digest('hex');
+
 app.post("/api/auth/send-email-change", async (req, res) => {
-  // Authentication required for email change requests
   let userId: string;
   try {
     userId = await authenticateFirebaseUser(req);
@@ -7504,57 +8042,133 @@ app.post("/api/auth/send-email-change", async (req, res) => {
   try {
     const userRecord = await adminAuth.getUser(userId);
     const currentEmail = (userRecord.email || '').trim().toLowerCase();
+    // Deutscher Kommentar: Nur Konten mit Passwort-Anmeldung duerfen die Adresse selbst aendern
+    if (!userRecord.providerData.some(p => p.providerId === 'password')) {
+      return res.status(400).json({ error: "E-poštnega naslova ni mogoče spremeniti pri prijavi z Google računom." });
+    }
 
     const { newEmail, displayName } = req.body || {};
     if (!newEmail || typeof newEmail !== 'string') {
       return res.status(400).json({ error: "Manjka nov e-poštni naslov." });
     }
-
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     const cleanNewEmail = newEmail.trim().toLowerCase();
-    if (!emailRegex.test(cleanNewEmail)) {
+    if (!emailRegex.test(cleanNewEmail) || cleanNewEmail.length > 254) {
       return res.status(400).json({ error: "Neveljaven format novega e-poštnega naslova." });
     }
-
     if (cleanNewEmail === currentEmail) {
       return res.status(400).json({ error: "Nov e-poštni naslov mora biti drugačen od trenutnega." });
     }
 
-    // If another Firebase user already uses this new email, do nothing and return success silently
+    // Deutscher Kommentar: Anfrage-Limit pro Nutzer (max. 3 pro Stunde), damit niemand Fremde mit Mails ueberhaeuft
+    const prevSnap = await adminDb.collection('email_change_requests').doc(userId).get();
+    const prev = prevSnap.exists ? prevSnap.data() || {} : {};
+    const recent = (Array.isArray(prev.history) ? prev.history : []).filter((t: number) => Date.now() - t < 60 * 60 * 1000);
+    if (recent.length >= 3) {
+      return res.status(429).json({ error: "Preveč zahtev za spremembo e-poštnega naslova. Poskusite znova čez eno uro." });
+    }
+
+    // Deutscher Kommentar: Existiert die Adresse bei einem anderen Konto, gleiche Antwort ohne Mail (kein Hinweis auf Konten)
+    let taken = false;
     try {
       const existingUser = await adminAuth.getUserByEmail(cleanNewEmail);
-      if (existingUser && existingUser.uid !== userId) {
-        return res.json({ success: true });
-      }
-    } catch (lookupErr: any) {
-      // User not found with new email, proceed normally
-    }
+      if (existingUser && existingUser.uid !== userId) taken = true;
+    } catch { /* Adresse frei */ }
 
-    const baseAppUrl = getAppBaseUrl(req);
-    const actionUrl = await adminAuth.generateVerifyAndChangeEmailLink(currentEmail, cleanNewEmail, {
-      url: `${baseAppUrl}/?tab=settings`
-    });
-
-    if (process.env.RESEND_API_KEY) {
-      const resend = new Resend(process.env.RESEND_API_KEY);
-      const htmlContent = await render(React.createElement(AuthEmailTemplate, {
-        type: 'verify_email',
-        actionUrl,
-        recipientName: displayName || userRecord.displayName || cleanNewEmail.split('@')[0],
-      }));
-
-      await resend.emails.send({
-        from: process.env.EMAIL_FROM || 'dražbenik.si <obvestila@drazbenik.si>',
-        to: cleanNewEmail,
-        subject: 'Potrdite spremembo e-poštnega naslova - dražbenik.si',
-        html: htmlContent,
+    const expiresAt = Date.now() + EMAIL_CHANGE_TTL_MS;
+    if (!taken) {
+      const token = crypto.randomBytes(32).toString('hex');
+      await adminDb.collection('email_change_requests').doc(userId).set({
+        new_email: cleanNewEmail,
+        old_email: currentEmail,
+        token_hash: hashEmailChangeToken(token),
+        expires_at: expiresAt,
+        created_at: Date.now(),
+        history: [...recent, Date.now()],
       });
+
+      const baseAppUrl = getAppBaseUrl(req);
+      const actionUrl = `${baseAppUrl}/?confirmEmailChange=${userId}.${token}`;
+      if (process.env.RESEND_API_KEY) {
+        const resend = new Resend(process.env.RESEND_API_KEY);
+        const from = process.env.EMAIL_FROM || 'dražbenik.si <obvestila@drazbenik.si>';
+        const name = displayName || userRecord.displayName || cleanNewEmail.split('@')[0];
+        const confirmHtml = await render(React.createElement(AuthEmailTemplate, { type: 'email_change_confirm', actionUrl, recipientName: name }));
+        await resend.emails.send({ from, to: cleanNewEmail, subject: 'Potrdite spremembo e-poštnega naslova - dražbenik.si', html: confirmHtml });
+        if (currentEmail) {
+          const noticeHtml = await render(React.createElement(AuthEmailTemplate, { type: 'email_change_notice', actionUrl: baseAppUrl, recipientName: name }));
+          await resend.emails.send({ from, to: currentEmail, subject: 'Zahteva za spremembo e-poštnega naslova - dražbenik.si', html: noticeHtml });
+        }
+      }
     }
 
-    res.json({ success: true });
+    res.json({ success: true, newEmail: cleanNewEmail, expiresAt });
   } catch (err: any) {
     console.error("send-email-change error:", err);
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: "E-poštnega naslova ni bilo mogoče spremeniti. Poskusite znova." });
+  }
+});
+
+// Deutscher Kommentar: Offene Anfrage fuer die Anzeige in den Einstellungen
+app.get("/api/auth/email-change-status", async (req, res) => {
+  let userId: string;
+  try {
+    userId = await authenticateFirebaseUser(req);
+  } catch (authErr: any) {
+    return res.status(401).json({ error: authErr.message || 'Unauthorized' });
+  }
+  try {
+    const snap = await adminDb.collection('email_change_requests').doc(userId).get();
+    const d = snap.exists ? snap.data() || {} : {};
+    if (!d.new_email || !d.expires_at || d.expires_at < Date.now()) return res.json({ pending: false });
+    res.json({ pending: true, newEmail: d.new_email, expiresAt: d.expires_at });
+  } catch (err: any) {
+    res.status(500).json({ error: "Stanja ni bilo mogoče pridobiti." });
+  }
+});
+
+// Deutscher Kommentar: Bestaetigung per Link (ohne Login moeglich, Token enthaelt Nutzer-ID und Zufallswert)
+app.post("/api/auth/confirm-email-change", async (req, res) => {
+  try {
+    const raw = typeof req.body?.token === 'string' ? req.body.token : '';
+    const dot = raw.indexOf('.');
+    if (dot < 1 || raw.length > 200) return res.status(400).json({ error: "Povezava ni veljavna." });
+    const uid = raw.slice(0, dot);
+    const token = raw.slice(dot + 1);
+    const ref = adminDb.collection('email_change_requests').doc(uid);
+    const snap = await ref.get();
+    const d = snap.exists ? snap.data() || {} : {};
+    if (!d.token_hash) return res.status(400).json({ error: "Povezava ni več veljavna ali je bila že uporabljena." });
+    const a = Buffer.from(hashEmailChangeToken(token));
+    const b = Buffer.from(String(d.token_hash));
+    if (a.length !== b.length || !timingSafeEqual(a, b)) return res.status(400).json({ error: "Povezava ni veljavna." });
+    if (!d.expires_at || d.expires_at < Date.now()) {
+      await ref.update({ token_hash: FieldValue.delete(), new_email: FieldValue.delete(), expires_at: FieldValue.delete() });
+      return res.status(410).json({ error: "Povezava je potekla (veljala je 10 minut). Vaš račun ostaja na starem e-poštnem naslovu." });
+    }
+    const newEmail = String(d.new_email);
+    try {
+      const other = await adminAuth.getUserByEmail(newEmail);
+      if (other && other.uid !== uid) return res.status(409).json({ error: "Ta e-poštni naslov je že v uporabi." });
+    } catch { /* frei */ }
+
+    await adminAuth.updateUser(uid, { email: newEmail, emailVerified: true });
+    await adminDb.collection('users').doc(uid).set({ email: newEmail, email_verified: true, updated_at: new Date().toISOString() }, { merge: true });
+    await ref.update({ token_hash: FieldValue.delete(), new_email: FieldValue.delete(), expires_at: FieldValue.delete(), confirmed_at: Date.now() });
+    // Deutscher Kommentar: Alte Sitzungen beenden, damit die Anmeldung mit der neuen Adresse erfolgt
+    await adminAuth.revokeRefreshTokens(uid).catch(() => {});
+
+    if (process.env.RESEND_API_KEY && d.old_email) {
+      try {
+        const resend = new Resend(process.env.RESEND_API_KEY);
+        const html = await render(React.createElement(AuthEmailTemplate, { type: 'email_changed', actionUrl: `${getAppBaseUrl(req)}/prijava`, recipientName: newEmail.split('@')[0] }));
+        await resend.emails.send({ from: process.env.EMAIL_FROM || 'dražbenik.si <obvestila@drazbenik.si>', to: String(d.old_email), subject: 'E-poštni naslov je bil spremenjen - dražbenik.si', html });
+      } catch (mailErr) { console.warn('email-changed notice failed', mailErr); }
+    }
+    res.json({ success: true, email: newEmail });
+  } catch (err: any) {
+    console.error("confirm-email-change error:", err);
+    res.status(500).json({ error: "Spremembe ni bilo mogoče potrditi. Poskusite znova." });
   }
 });
 
@@ -7970,10 +8584,18 @@ const handleProcessSubscriptionRenewals = async (req: express.Request, res: expr
     const thirtyDaysAgo = new Date();
     thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
 
-    const usersSnapshot = await adminDb.collection('users')
-      .where('subscription_active', '==', true)
-      .where('subscription_paid_at', '<=', thirtyDaysAgo.toISOString())
-      .get();
+    // Deutscher Kommentar: Fallback ohne zusammengesetzten Index (subscription_active, subscription_paid_at)
+    let usersSnapshot: any;
+    try {
+      usersSnapshot = await adminDb.collection('users')
+        .where('subscription_active', '==', true)
+        .where('subscription_paid_at', '<=', thirtyDaysAgo.toISOString())
+        .get();
+    } catch (idxErr: any) {
+      if (idxErr?.code !== 9 && !/index/i.test(idxErr?.message || '')) throw idxErr;
+      const eq = await adminDb.collection('users').where('subscription_active', '==', true).get();
+      usersSnapshot = { docs: eq.docs.filter((d: any) => String(d.data()?.subscription_paid_at || '9') <= thirtyDaysAgo.toISOString()) };
+    }
 
     let processed = 0;
     let failed = 0;
@@ -8203,6 +8825,24 @@ app.post("/api/auctions/confirm-receipt", async (req, res) => {
     });
 
     await recordSaleCompletion(auction_id, tx.seller_id);
+
+    // Deutscher Kommentar: Verkaeufer auch auf der Seite informieren, dass der Kaeufer den Erhalt bestaetigt hat
+    try {
+      const aSnapN = await safeGetDoc(adminDb.collection('auctions').doc(auction_id));
+      const aN: any = aSnapN.data() || {};
+      await createNotification({ emailed: true,
+        userId: tx.seller_id,
+        type: 'receipt_confirmed',
+        auctionId: auction_id,
+        auctionTitle: aN.title?.SLO || aN.title?.EN || (typeof aN.title === 'string' ? aN.title : ''),
+        imageUrl: Array.isArray(aN.images) ? (typeof aN.images[0] === 'string' ? aN.images[0] : aN.images[0]?.url) : undefined,
+        price: Number(tx.item_price || aN.current_price || 0),
+        message: 'Kupec je potrdil prevzem predmeta. Prodaja je zaključena.',
+        target: 'sold'
+      });
+    } catch (nErr: any) {
+      console.warn('[confirm-receipt] seller notification failed:', nErr?.message);
+    }
     
     try {
       const sellerDoc = await safeGetDoc(adminDb.collection('users').doc(tx.seller_id));
@@ -8219,7 +8859,7 @@ app.post("/api/auctions/confirm-receipt", async (req, res) => {
           type: 'item_delivered_seller',
           recipientName: seller.first_name || seller.name || 'prodajalec',
           auctionTitle: auctionTitleText,
-          auctionImageUrl: auction?.images?.[0]?.url || auction?.images?.[0],
+          auctionImageUrl: normalizeAuctionImage(auction?.images?.[0]),
           currentPrice: tx.item_price,
           auctionUrl,
           settingsUrl: `${baseAppUrl}/?tab=settings`
@@ -8310,6 +8950,7 @@ app.get("/api/orders/payment-status", async (req, res) => {
       dispute_kind: tx.dispute_kind || null,
       proof_requested_until: tx.proof_requested_until || null,
       seller_proof_at: tx.seller_proof_at || null,
+      dispute: deriveDisputeState(tx),
       not_received_allowed_from: tx.shipped_at
         ? new Date(new Date(tx.shipped_at).getTime() + ((tx.buyer_snapshot?.country_code || 'SI') !== 'SI' || (tx.seller_snapshot?.country_code || 'SI') !== 'SI' ? NOT_RECEIVED_MIN_DAYS_CROSS_BORDER : NOT_RECEIVED_MIN_DAYS_DOMESTIC) * 86400000).toISOString()
         : null,
@@ -8633,7 +9274,7 @@ app.post("/api/reviews/submit", async (req, res) => {
     // Deutscher Kommentar: Verkaeufer per Benachrichtigung und E-Mail ueber die neue Bewertung informieren
     await (async () => {
       try {
-        await createNotification({
+        await createNotification({ emailed: true,
           userId: actualSellerId,
           type: 'review_received',
           auctionId: auction_id,
@@ -8740,16 +9381,17 @@ app.get("/api/invoices/mine", async (req, res) => {
       try {
         if (data.auction_id) {
           const aDoc = await safeGetDoc(adminDb.collection('auctions').doc(data.auction_id));
-          if (aDoc.exists) {
+          if (aDoc.exists()) {
             const a = aDoc.data() || {};
-            title = typeof a.title === 'string' ? a.title : (a.title?.sl || a.title?.en || '');
+            // Deutscher Kommentar: Titel ist als SLO/EN/DE gespeichert (Grossbuchstaben)
+            title = typeof a.title === 'string' ? a.title : (a.title?.SLO || a.title?.EN || a.title?.DE || a.title?.sl || a.title?.en || '');
             image = (Array.isArray(a.images) && a.images[0]) || a.image || '';
             sellerName = a.seller_name || a.seller?.name || a.seller?.username || '';
           }
         }
         if (data.transaction_id) {
           const tDoc = await safeGetDoc(adminDb.collection('transactions').doc(data.transaction_id));
-          if (tDoc.exists) {
+          if (tDoc.exists()) {
             const t = tDoc.data() || {};
             amountTotal = typeof t.amount_total === 'number' ? t.amount_total : null;
             itemPrice = typeof t.item_price === 'number' ? t.item_price : null;
@@ -8891,7 +9533,7 @@ app.get("/api/invoices/file", async (req, res) => {
     }
 
     const auctionDoc = await safeGetDoc(adminDb.collection('auctions').doc(auction_id));
-    if (!auctionDoc.exists) {
+    if (!auctionDoc.exists()) {
       return res.status(404).json({ error: "Dražba ni bila najdena." });
     }
     const auction = auctionDoc.data() || {};
@@ -8928,6 +9570,26 @@ app.get("/api/invoices/file", async (req, res) => {
 
     if (txData?.invoice_review_required) {
       return res.status(400).json({ error: "Račun je v pregledu in še ni na voljo." });
+    }
+
+    // Deutscher Kommentar: Der Verkaeufer erhaelt nur den Kaufvertrag (Seite 1). Die Provisionsrechnung betrifft allein den Kaeufer.
+    if (authUid === sellerId && authUid !== winnerId && txDoc && txData?.sales_invoice_no) {
+      let bSnapshot = txData.buyer_snapshot;
+      if (!bSnapshot && winnerId) {
+        const uS = await safeGetDoc(adminDb.collection('users').doc(winnerId));
+        if (uS.exists()) bSnapshot = uS.data();
+      }
+      let sSnapshot = txData.seller_snapshot;
+      if (!sSnapshot && sellerId) {
+        const sS = await safeGetDoc(adminDb.collection('users').doc(sellerId));
+        if (sS.exists()) sSnapshot = sS.data();
+      }
+      const contractPdf = await generateInvoicePDF({ id: txDoc.id, ...txData }, bSnapshot, sSnapshot, auction, txData.sales_invoice_no, txData.commission_invoice_no, 'sales');
+      const cleanNo = String(txData.sales_invoice_no).replace(/[^a-zA-Z0-9_-]/g, '_');
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `${String(inline) === '1' ? 'inline' : 'attachment'}; filename="kupoprodajna_pogodba_${cleanNo}.pdf"`);
+      res.setHeader('Cache-Control', 'private, no-cache, no-store, must-revalidate');
+      return res.send(contractPdf);
     }
 
     let pdfBuffer: Buffer | null = null;
@@ -8982,13 +9644,13 @@ app.get("/api/invoices/file", async (req, res) => {
       let buyerSnapshot = txData.buyer_snapshot;
       if (!buyerSnapshot && winnerId) {
         const uSnap = await safeGetDoc(adminDb.collection('users').doc(winnerId));
-        if (uSnap.exists) buyerSnapshot = uSnap.data();
+        if (uSnap.exists()) buyerSnapshot = uSnap.data();
       }
 
       let sellerSnapshot = txData.seller_snapshot;
       if (!sellerSnapshot && sellerId) {
         const sSnap = await safeGetDoc(adminDb.collection('users').doc(sellerId));
-        if (sSnap.exists) sellerSnapshot = sSnap.data();
+        if (sSnap.exists()) sellerSnapshot = sSnap.data();
       }
 
       const transactionRecord = { id: txDoc.id, ...txData, ...updatedFields };
@@ -9043,7 +9705,7 @@ app.get("/api/invoices/download-url", async (req, res) => {
     }
 
     const auctionDoc = await safeGetDoc(adminDb.collection('auctions').doc(auction_id));
-    if (!auctionDoc.exists) {
+    if (!auctionDoc.exists()) {
       return res.status(404).json({ error: "Dražba ni bila najdena." });
     }
     const auction = auctionDoc.data() || {};
@@ -9488,9 +10150,7 @@ app.post("/api/auctions/offer-second-chance", async (req, res) => {
 
     const userDoc = await safeGetDoc(adminDb.collection('users').doc(userId));
     const userData = userDoc.data() || {};
-    if (userData.isBlocked) {
-      return res.status(403).json({ error: "Vaš račun je začasno blokiran." });
-    }
+    // Deutscher Kommentar: Gesperrte Nutzer (3 Strikes) duerfen bereits gewonnene Auktionen weiterhin bezahlen - die Sperre gilt nur fuer neue Gebote
     try {
       await assertVerifiedUser(userId, userData);
     } catch (verErr: any) {
@@ -9572,21 +10232,7 @@ app.post("/api/auctions/offer-second-chance", async (req, res) => {
     const firstWinnerId = auction.winner_id || auction.winnerId;
     if (firstWinnerId && !auction.unpaid_strike_applied && pas !== 'unsold' && auction.payment_status !== 'paid') {
       try {
-        const fwRef = adminDb.collection('users').doc(firstWinnerId);
-        let reachedThree = false;
-        await adminDb.runTransaction(async (t) => {
-          const aSnap = await t.get(auctionRef);
-          if ((aSnap.data() || {}).unpaid_strike_applied === true) return;
-          const uSnap = await t.get(fwRef);
-          const uData: any = uSnap.exists ? (uSnap.data() || {}) : {};
-          const cur = Number(uData.unpaidStrikes ?? uData.unpaid_penalties ?? uData.unpaidPenalties ?? 0);
-          const upd: any = { unpaidStrikes: FieldValue.increment(1), unpaid_penalties: FieldValue.increment(1) };
-          if (cur + 1 >= 3) { upd.isBlocked = true; reachedThree = true; }
-          t.update(fwRef, upd);
-          t.update(auctionRef, { unpaid_strike_applied: true });
-        });
-        if (reachedThree) { try { await markIdentityBlocked(firstWinnerId); } catch {} }
-        await syncPublicProfile(firstWinnerId);
+        await applyUnpaidStrikeOncePerPackage(auction_id, firstWinnerId, auction.package_id || null);
       } catch (strikeErr: any) {
         console.warn('[OFFER 2ND CHANCE] Strike for first winner failed:', strikeErr?.message);
       }
@@ -9609,7 +10255,7 @@ app.post("/api/auctions/offer-second-chance", async (req, res) => {
     // Deutscher Kommentar: 2. Bieter per Website-Benachrichtigung und E-Mail informieren
     try {
       const brief = getAuctionBrief(auction);
-      await createNotification({
+      await createNotification({ emailed: true,
         userId: secondWinnerId,
         type: 'second_chance_offer',
         auctionId: auction_id,
@@ -9649,6 +10295,53 @@ app.post("/api/auctions/offer-second-chance", async (req, res) => {
 });
 
 // Republish an unsold, expired or canceled auction
+// Deutscher Kommentar: Verkaeufer loescht eine eigene, beendete und nicht bezahlte (unverkaufte) Auktion samt Geboten und privaten Daten
+app.post("/api/auctions/delete-unsold", async (req, res, next) => {
+  // Deutscher Kommentar: Ohne einzelne ID greift die Sammel-Variante (auction_ids) weiter unten
+  if (!req.body?.auction_id && Array.isArray(req.body?.auction_ids)) return next();
+  let userId: string;
+  try {
+    userId = await authenticateFirebaseUser(req);
+  } catch (authErr: any) {
+    return res.status(401).json({ error: authErr.message || 'Niste prijavljeni.' });
+  }
+  try {
+    const { auction_id } = req.body || {};
+    if (!auction_id) return res.status(400).json({ error: "Manjka ID dražbe." });
+    await finalizeAuction(auction_id).catch(() => null);
+    const auctionRef = adminDb.collection('auctions').doc(auction_id);
+    const auctionDoc = await safeGetDoc(auctionRef);
+    if (!auctionDoc.exists()) return res.status(404).json({ error: "Dražba ne obstaja." });
+    const auction: any = auctionDoc.data() || {};
+    if ((auction.seller_id || auction.sellerId) !== userId) return res.status(403).json({ error: "Nimate pravic za to dejanje. Niste prodajalec te dražbe." });
+    const rawEnd = auction.end_time || auction.endTime;
+    const ended = (rawEnd && new Date(rawEnd).getTime() <= Date.now()) || auction.status !== 'active';
+    if (!ended) return res.status(400).json({ error: "Aktivne dražbe ni mogoče izbrisati." });
+    const pas = auction.post_auction_status;
+    if (auction.payment_status === 'paid' || pas === 'paid' || pas === 'delivered') {
+      return res.status(400).json({ error: "Plačane ali zmagane dražbe ni mogoče izbrisati." });
+    }
+    const nowMs = Date.now();
+    if (['awaiting_payment_1st', 'pending_payment', 'awaiting_payment', 'awaiting_payment_2nd'].includes(pas)) {
+      const dl = auction.payment_deadline ? new Date(auction.payment_deadline).getTime() : 0;
+      if (dl > nowMs) return res.status(400).json({ error: "Dražbe ni mogoče izbrisati, dokler teče rok za plačilo." });
+    }
+    if (pas === 'offered_2nd' && (auction.second_chance_deadline ? new Date(auction.second_chance_deadline).getTime() : 0) > nowMs) {
+      return res.status(400).json({ error: "Dražbe ni mogoče izbrisati, dokler teče rok za sprejem druge možnosti." });
+    }
+    const txSnap = await adminDb.collection('transactions').where('auction_id', '==', auction_id).limit(5).get();
+    if (txSnap.docs.some((d: any) => !['REFUNDED', 'CANCELLED'].includes(String(d.data()?.status || '').toUpperCase()) && d.data()?.status !== 'duplicate_refunded')) {
+      return res.status(400).json({ error: "Dražbe s plačilom ni mogoče izbrisati." });
+    }
+    await adminDb.recursiveDelete(auctionRef);
+    await adminDb.recursiveDelete(adminDb.collection('auctions_private').doc(auction_id)).catch(() => null);
+    return res.json({ success: true, message: "Dražba je izbrisana." });
+  } catch (err: any) {
+    console.error('Error in delete-unsold:', err);
+    return res.status(500).json({ error: err.message || 'Napaka pri brisanju dražbe.' });
+  }
+});
+
 app.post("/api/auctions/republish", async (req, res) => {
   let userId: string;
   try {
@@ -9665,6 +10358,7 @@ app.post("/api/auctions/republish", async (req, res) => {
 
     const userDoc = await safeGetDoc(adminDb.collection('users').doc(userId));
     const userData = userDoc.data() || {};
+    // Deutscher Kommentar: Ponovna objava je nova objava - gesperrte Nutzer (3 Strikes) duerfen sie nicht ausfuehren
     if (userData.isBlocked) {
       return res.status(403).json({ error: "Vaš račun je začasno blokiran." });
     }
@@ -9764,7 +10458,9 @@ app.post("/api/auctions/republish", async (req, res) => {
       current_proxy_bid: FieldValue.delete(),
       currentProxyBid: FieldValue.delete(),
       hidden_max_bid: FieldValue.delete(),
-      hiddenMaxBid: FieldValue.delete()
+      hiddenMaxBid: FieldValue.delete(),
+      // Deutscher Kommentar: Einzelveroeffentlichung aus einem Paket loest den Artikel aus der Sammlung
+      ...(req.body?.detach_package === true ? { is_package: false, package_id: null, packageId: null, package_title: null } : {})
     });
 
     // 2. Delete private auction secret data document
@@ -10032,6 +10728,7 @@ app.post("/api/auctions/second-chance-respond", async (req, res) => {
         const sId = respondedAuction.seller_id || respondedAuction.sellerId;
         const accepted = action === 'accept';
         await createNotification({
+          emailed: !accepted,
           userId: sId,
           type: accepted ? 'second_chance_accepted' : 'second_chance_failed',
           auctionId: auction_id,
@@ -10287,7 +10984,8 @@ app.post("/api/profile/update", async (req, res) => {
         return res.status(400).json({ error: "Letnica rojstva ni veljavna." });
       }
     }
-    const ageRestricted = Number.isInteger(birthYear) && currentYear - birthYear < MIN_USER_AGE;
+    // Deutscher Kommentar: Konten von Unternehmen/Selbststaendigen erfordern Volljaehrigkeit (18), Privatpersonen mindestens MIN_USER_AGE
+    const ageRestricted = Number.isInteger(birthYear) && currentYear - birthYear < (userType === 'business' ? 18 : MIN_USER_AGE);
     const autoInvoiceGen = body.auto_invoice_generation !== false && body.autoInvoiceGeneration !== false;
     const emailNotifs = typeof body.email_notifications === 'object' ? body.email_notifications : (typeof body.emailNotifications === 'object' ? body.emailNotifications : undefined);
 
@@ -10678,6 +11376,337 @@ app.post("/api/packages/publish", async (req, res) => {
   }
 });
 
+// Deutscher Kommentar: Sammelzahlung - mehrere Gewinne desselben Pakets werden zu EINER Auktion (Sammel-Dokument) zusammengefasst:
+// eine Zahlung, eine Provision, eine Rechnung, ein PIN. Die Artikel bleiben als Teilartikel (merged_into) erhalten.
+const imgOf = (x: any) => (x && typeof x === 'object' ? (x.url || x.path || '') : x) || '';
+
+app.post("/api/packages/bundle", async (req, res) => {
+  let userId: string;
+  try {
+    userId = await authenticateFirebaseUser(req);
+  } catch (authErr: any) {
+    return res.status(401).json({ error: authErr.message || 'Niste prijavljeni.' });
+  }
+  try {
+    const packageId = req.body?.package_id;
+    if (!packageId || typeof packageId !== 'string') return res.status(400).json({ error: "Manjka ID paketa." });
+    const col = adminDb.collection('auctions');
+    let snap = await col.where('package_id', '==', packageId).get();
+    if (snap.empty) return res.status(404).json({ error: "Paket ne obstaja." });
+    for (const d of snap.docs) {
+      const x: any = d.data() || {};
+      const e = new Date(x.end_time || x.endTime || 0).getTime();
+      if (x.status === 'active' && e <= Date.now()) await finalizeAuction(d.id).catch(() => null);
+    }
+    snap = await col.where('package_id', '==', packageId).get();
+    const nowMs = Date.now();
+    const running = snap.docs.some((d: any) => {
+      const x: any = d.data() || {};
+      return x.status === 'active' && new Date(x.end_time || x.endTime || 0).getTime() > nowMs;
+    });
+    if (running) return res.status(400).json({ error: "Plačilo je mogoče po koncu zadnje dražbe v paketu.", code: 'PACKAGE_STILL_RUNNING' });
+
+    const mine = snap.docs.filter((d: any) => {
+      const x: any = d.data() || {};
+      return (x.winner_id || x.winnerId) === userId && x.payment_status !== 'paid' && x.post_auction_status === 'awaiting_payment_1st';
+    });
+    if (mine.length === 0) return res.status(400).json({ error: "V tem paketu nimate predmetov za plačilo." });
+
+    const bundleId = `bundle_${packageId}_${userId}`.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 120);
+    const bundleRef = col.doc(bundleId);
+    const existing = await bundleRef.get();
+    if (existing.exists) {
+      const ex: any = existing.data() || {};
+      if (ex.post_auction_status === 'awaiting_payment_1st' && ex.payment_status !== 'paid') return res.json({ success: true, bundle_id: bundleId });
+    }
+    if (mine.length < 2) return res.status(400).json({ error: "Za skupno plačilo potrebujete vsaj dva zmagana predmeta paketa." });
+    if (mine.some((d: any) => (new Date((d.data() || {}).payment_deadline || 0).getTime() <= nowMs))) {
+      return res.status(400).json({ error: "Rok za plačilo je potekel." });
+    }
+    // Deutscher Kommentar: Laufende Einzel-Ueberweisungen verhindern die Zusammenfassung
+    if (mine.some((d: any) => (d.data() || {}).bank_transfer_pending === true)) {
+      return res.status(409).json({ error: "Za enega od predmetov že teče plačilo z nakazilom. Najprej ga zaključite ali prekličite." });
+    }
+
+    const items = mine.map((d: any) => ({ id: d.id, ...(d.data() || {}) } as any))
+      .sort((a: any, b: any) => new Date(a.end_time || a.endTime || 0).getTime() - new Date(b.end_time || b.endTime || 0).getTime());
+    const first = items[0];
+    const titleOf = (it: any) => (typeof it.title === 'object' ? (it.title?.SLO || it.title?.EN || '') : it.title) || 'Predmet';
+    const priceCentsOf = (it: any) => parseAmountToCents(it.current_price ?? it.currentBid ?? it.starting_price ?? 0);
+    const totalCents = items.reduce((sum: number, it: any) => sum + priceCentsOf(it), 0);
+    if (totalCents <= 0) return res.status(400).json({ error: "Znesek paketa ni veljaven." });
+
+    const shipOf = (it: any) => { const n = Number(it.shipping_cost); return Number.isFinite(n) && n > 0 ? Math.round(n * 100) : 0; };
+    const vehicleItem = items.find((it: any) => isRegisteredVehicle(it.category, it.specifications));
+    const anyPickupOnly = items.some((it: any) => it.delivery_option === 'pickup_only') || Boolean(vehicleItem);
+    const allShipOnly = items.every((it: any) => it.delivery_option === 'shipping_only');
+    // Deutscher Kommentar: Regel gemischte Lieferung - ist ein Artikel nur abholbar, wird das ganze Paket als Abholung behandelt (keine Versandkosten)
+    const bundleOption = anyPickupOnly ? 'pickup_only' : (allShipOnly ? 'shipping_only' : 'both');
+    const mixedPickup = anyPickupOnly && items.some((it: any) => it.delivery_option !== 'pickup_only' && !isRegisteredVehicle(it.category, it.specifications));
+    const shippingSumCents = items.reduce((sum: number, it: any) => sum + shipOf(it), 0);
+
+    const pkgTitle = String(first.package_title || titleOf(first));
+    const lines = items.map((it: any, i: number) => `${i + 1}. ${titleOf(it)} – ${(priceCentsOf(it) / 100).toFixed(2).replace('.', ',')} €`);
+    const descText = `Sklop predmetov iz paketa »${pkgTitle}«:\n${lines.join('\n')}`;
+    const bundleTitle = `${pkgTitle} – paket (${items.length} predmetov)`;
+    const images: any[] = [];
+    items.forEach((it: any) => { const im = Array.isArray(it.images) ? it.images[0] : null; if (im && images.length < 12) images.push(im); });
+    items.forEach((it: any) => (Array.isArray(it.images) ? it.images.slice(1) : []).forEach((im: any) => { if (images.length < 12) images.push(im); }));
+    const lastEnd = items.reduce((m: number, it: any) => Math.max(m, new Date(it.end_time || it.endTime || 0).getTime()), 0);
+    const deadlineMs = items.reduce((m: number, it: any) => Math.max(m, new Date(it.payment_deadline || 0).getTime()), 0);
+    const nowIso = new Date().toISOString();
+    const pick = (o: any, keys: string[]) => keys.reduce((acc: any, k) => (o[k] !== undefined ? { ...acc, [k]: o[k] } : acc), {});
+
+    const bundleDoc = {
+      ...pick(vehicleItem || first, ['category', 'specifications', 'condition']),
+      ...pick(first, ['seller_id', 'sellerId', 'seller_name', 'sellerName', 'seller_username', 'seller_avatar', 'location', 'region', 'country', 'country_code']),
+      id: bundleId,
+      is_bundle: true,
+      bundle_items_synced: false,
+      bundle_package_id: packageId,
+      bundle_item_ids: items.map((it: any) => it.id),
+      bundle_items: items.map((it: any) => ({
+        id: it.id, title: titleOf(it), price_cents: priceCentsOf(it), shipping_cents: shipOf(it),
+        delivery_option: it.delivery_option || null, image: imgOf(Array.isArray(it.images) ? it.images[0] : null)
+      })),
+      bundle_original_shipping_cents: shippingSumCents,
+      bundle_mixed_pickup: mixedPickup,
+      title: { SLO: bundleTitle, EN: bundleTitle, DE: bundleTitle },
+      description: { SLO: descText, EN: descText, DE: descText },
+      images,
+      item_count: items.length,
+      current_price: totalCents / 100,
+      currentBid: totalCents / 100,
+      bid_count: items.reduce((sum: number, it: any) => sum + (Number(it.bid_count) || 0), 0),
+      delivery_option: bundleOption,
+      shipping_fee_type: 'fixed',
+      shipping_cost: bundleOption === 'pickup_only' ? 0 : shippingSumCents / 100,
+      end_time: new Date(lastEnd).toISOString(),
+      status: 'completed',
+      post_auction_status: 'awaiting_payment_1st',
+      payment_status: 'unpaid',
+      payment_deadline: new Date(deadlineMs).toISOString(),
+      winner_id: userId,
+      winnerId: userId,
+      winner_notified: true,
+      is_package: false,
+      package_id: null,
+      packageId: null,
+      created_at: nowIso,
+    };
+    try {
+      await bundleRef.create(bundleDoc);
+    } catch (createErr: any) {
+      // Deutscher Kommentar: Parallel erzeugt oder alt vorhanden - alte, abgelaufene Sammel-Dokumente werden ersetzt
+      const cur = await bundleRef.get();
+      const c: any = cur.exists ? cur.data() || {} : {};
+      if (cur.exists && c.post_auction_status === 'awaiting_payment_1st' && c.payment_status !== 'paid') return res.json({ success: true, bundle_id: bundleId });
+      if (cur.exists && c.payment_status !== 'paid') await bundleRef.set(bundleDoc);
+      else throw createErr;
+    }
+    const mergeBatch = adminDb.batch();
+    for (const it of items) mergeBatch.update(col.doc(it.id), { merged_into: bundleId });
+    await mergeBatch.commit();
+    return res.json({ success: true, bundle_id: bundleId });
+  } catch (err: any) {
+    console.error('Error in /api/packages/bundle:', err);
+    return res.status(500).json({ error: "Skupnega plačila ni bilo mogoče pripraviti." });
+  }
+});
+
+// Deutscher Kommentar: Kaeufer bittet um Senkung der Versandkosten einer Sammelzahlung (zeitlich unbegrenzt, Zahlungsfrist laeuft unveraendert weiter)
+app.post("/api/bundles/shipping-request", async (req, res) => {
+  let userId: string;
+  try {
+    userId = await authenticateFirebaseUser(req);
+  } catch (authErr: any) {
+    return res.status(401).json({ error: authErr.message || 'Niste prijavljeni.' });
+  }
+  try {
+    const bundleId = req.body?.bundle_id;
+    if (!bundleId || typeof bundleId !== 'string') return res.status(400).json({ error: "Manjka ID paketa." });
+    const ref = adminDb.collection('auctions').doc(bundleId);
+    const outcome = await adminDb.runTransaction(async (t) => {
+      const snap = await t.get(ref);
+      if (!snap.exists) return { code: 404, error: "Paket ne obstaja." } as any;
+      const a: any = snap.data() || {};
+      if (a.is_bundle !== true || (a.winner_id || a.winnerId) !== userId) return { code: 403, error: "Nimate pravic za to dejanje." };
+      if (a.payment_status === 'paid' || a.post_auction_status !== 'awaiting_payment_1st') return { code: 400, error: "Paket je že plačan ali plačilo ni več mogoče." };
+      if (a.bank_transfer_pending === true) return { code: 400, error: "Za paket že teče plačilo z nakazilom." };
+      if (a.delivery_option === 'pickup_only' || Number(a.shipping_cost) <= 0) return { code: 400, error: "Pri tem paketu ni poštnine, ki bi jo bilo mogoče znižati." };
+      if (a.shipping_request) return { code: 400, error: "Zahtevo za znižanje poštnine ste že oddali." };
+      t.update(ref, { shipping_request: { status: 'open', requested_at: new Date().toISOString(), original_cents: Math.round(Number(a.shipping_cost) * 100) } });
+      return { code: 200, a };
+    });
+    if (outcome.code !== 200) return res.status(outcome.code).json({ error: outcome.error });
+    const a: any = outcome.a;
+    await createNotification({
+      userId: a.seller_id || a.sellerId, type: 'shipping_request', auctionId: bundleId,
+      auctionTitle: a.title?.SLO || 'Paket', imageUrl: imgOf(a.images?.[0]), price: Number(a.current_price || 0),
+      message: 'Kupec je pri paketu zaprosil za znižanje skupne poštnine. Zahtevo sprejmite (in vpišite novo poštnino, največ do seštevka) ali zavrnite v razdelku »Prodane dražbe«.',
+      target: 'sold'
+    }).catch(() => null);
+    return res.json({ success: true });
+  } catch (err: any) {
+    console.error('Error in /api/bundles/shipping-request:', err);
+    return res.status(500).json({ error: "Zahteve ni bilo mogoče oddati." });
+  }
+});
+
+// Deutscher Kommentar: Verkaeufer beantwortet die Anfrage: annehmen (neue Versandkosten <= Summe) oder ablehnen
+app.post("/api/bundles/shipping-response", async (req, res) => {
+  let userId: string;
+  try {
+    userId = await authenticateFirebaseUser(req);
+  } catch (authErr: any) {
+    return res.status(401).json({ error: authErr.message || 'Niste prijavljeni.' });
+  }
+  try {
+    const { bundle_id, action, new_shipping_cost } = req.body || {};
+    if (!bundle_id || typeof bundle_id !== 'string' || !['accept', 'decline'].includes(action)) return res.status(400).json({ error: "Neveljavni podatki." });
+    const ref = adminDb.collection('auctions').doc(bundle_id);
+    const pre = await ref.get();
+    if (!pre.exists) return res.status(404).json({ error: "Paket ne obstaja." });
+    const pa: any = pre.data() || {};
+    if (pa.is_bundle !== true || (pa.seller_id || pa.sellerId) !== userId) return res.status(403).json({ error: "Nimate pravic za to dejanje." });
+    let newCents = 0;
+    if (action === 'accept') {
+      const n = Number(new_shipping_cost);
+      newCents = Math.round(n * 100);
+      const maxCents = Number(pa.bundle_original_shipping_cents) || Math.round(Number(pa.shipping_cost || 0) * 100);
+      if (!Number.isFinite(n) || n < 0 || newCents > maxCents) {
+        return res.status(400).json({ error: `Nova poštnina mora biti med 0 € in ${(maxCents / 100).toFixed(2).replace('.', ',')} € (seštevek poštnin).` });
+      }
+      // Deutscher Kommentar: Offene Kartenzahlung mit alter Summe ungueltig machen; bereits bezahlte Session verhindert die Aenderung
+      if (pa.last_checkout_session_id) {
+        try {
+          const stripe = getStripe();
+          const sess = await stripe.checkout.sessions.retrieve(pa.last_checkout_session_id);
+          if (sess.status === 'complete') return res.status(409).json({ error: "Kupec je plačilo že opravil. Poštnine ni več mogoče spremeniti." });
+          if (sess.status === 'open') await stripe.checkout.sessions.expire(pa.last_checkout_session_id).catch(() => null);
+        } catch (e: any) { console.warn('[shipping-response] session check failed:', e?.message); }
+      }
+    }
+    const outcome = await adminDb.runTransaction(async (t) => {
+      const snap = await t.get(ref);
+      const a: any = snap.data() || {};
+      if (a.payment_status === 'paid' || a.post_auction_status !== 'awaiting_payment_1st') return { code: 400, error: "Paket je že plačan ali plačilo ni več mogoče." } as any;
+      if (a.bank_transfer_pending === true) return { code: 400, error: "Za paket že teče plačilo z nakazilom." };
+      if (!a.shipping_request || a.shipping_request.status !== 'open') return { code: 400, error: "Ni odprte zahteve za znižanje poštnine." };
+      const nowIso = new Date().toISOString();
+      if (action === 'accept') {
+        t.update(ref, { shipping_cost: newCents / 100, shipping_request: { ...a.shipping_request, status: 'accepted', new_cents: newCents, decided_at: nowIso } });
+      } else {
+        t.update(ref, { shipping_request: { ...a.shipping_request, status: 'declined', decided_at: nowIso } });
+      }
+      return { code: 200, a };
+    });
+    if (outcome.code !== 200) return res.status(outcome.code).json({ error: outcome.error });
+    const a: any = outcome.a;
+    const priceTxt = (c: number) => (c / 100).toFixed(2).replace('.', ',');
+    await createNotification({
+      userId: a.winner_id || a.winnerId, type: 'shipping_response', auctionId: bundle_id,
+      auctionTitle: a.title?.SLO || 'Paket', imageUrl: imgOf(a.images?.[0]), price: Number(a.current_price || 0),
+      message: action === 'accept'
+        ? `Prodajalec je znižal poštnino na ${priceTxt(newCents)} €. Plačilo paketa je zdaj ceneje. Rok za plačilo se ni spremenil.`
+        : 'Prodajalec je zavrnil znižanje poštnine. Velja prvotna poštnina; rok za plačilo se ni spremenil.',
+      target: 'winnings'
+    }).catch(() => null);
+    return res.json({ success: true });
+  } catch (err: any) {
+    console.error('Error in /api/bundles/shipping-response:', err);
+    return res.status(500).json({ error: "Odločitve ni bilo mogoče shraniti." });
+  }
+});
+
+// Deutscher Kommentar: Pruefung, ob eine Auktion geloescht werden darf (beendet/unveroeffentlicht, nicht bezahlt, kein laufender Vorgang)
+async function getAuctionDeleteBlocker(auctionId: string, auction: any): Promise<string | null> {
+  const nowMs = Date.now();
+  const rawEnd = auction.end_time || auction.endTime;
+  const ended = (rawEnd && new Date(rawEnd).getTime() <= nowMs) || auction.status !== 'active';
+  if (!ended) return "Paket vsebuje aktivno dražbo.";
+  const pas = auction.post_auction_status;
+  if (auction.payment_status === 'paid' || pas === 'paid' || pas === 'delivered' || pas === 'shipped') {
+    return "Paket vsebuje plačano ali zmagano dražbo.";
+  }
+  if (['awaiting_payment_1st', 'pending_payment', 'awaiting_payment', 'awaiting_payment_2nd'].includes(pas)) {
+    const dl = auction.payment_deadline ? new Date(auction.payment_deadline).getTime() : 0;
+    if (dl > nowMs) return "Za dražbo v paketu še teče rok za plačilo.";
+  }
+  if (pas === 'offered_2nd' && (auction.second_chance_deadline ? new Date(auction.second_chance_deadline).getTime() : 0) > nowMs) {
+    return "Za dražbo v paketu še teče rok za sprejem druge možnosti.";
+  }
+  if (auction.bank_transfer_pending === true) return "Za dražbo v paketu teče plačilo z nakazilom.";
+  const txSnap = await adminDb.collection('transactions').where('auction_id', '==', auctionId).limit(5).get();
+  if (txSnap.docs.some((d: any) => !['REFUNDED', 'CANCELLED'].includes(String(d.data()?.status || '').toUpperCase()) && d.data()?.status !== 'duplicate_refunded')) {
+    return "Za dražbo v paketu obstaja plačilo.";
+  }
+  return null;
+}
+
+// Deutscher Kommentar: Verkaeufer loescht ein ganzes Paket (alle Artikel, Gebote, private Daten) - nur wenn nichts bezahlt/laufend ist
+app.post("/api/packages/delete", async (req, res) => {
+  let userId: string;
+  try {
+    userId = await authenticateFirebaseUser(req);
+  } catch (authErr: any) {
+    return res.status(401).json({ error: authErr.message || 'Niste prijavljeni.' });
+  }
+  try {
+    const packageId = req.body?.package_id;
+    if (!packageId || typeof packageId !== 'string') return res.status(400).json({ error: "Manjka ID paketa." });
+    const pkgRef = adminDb.collection('packages').doc(packageId);
+    const pkgSnap = await pkgRef.get();
+    const pkg: any = pkgSnap.exists ? pkgSnap.data() || {} : {};
+    if (pkgSnap.exists && pkg.seller_id && pkg.seller_id !== userId) return res.status(403).json({ error: "Paket pripada drugemu uporabniku." });
+
+    // Deutscher Kommentar: Mitglieder aus Paket-Dokument und aus Auktionen mit package_id zusammenfuehren
+    const ids = new Set<string>(Array.isArray(pkg.auction_ids) ? pkg.auction_ids.filter((x: any) => typeof x === 'string') : []);
+    const byField = await adminDb.collection('auctions').where('package_id', '==', packageId).get();
+    byField.docs.forEach((d: any) => ids.add(d.id));
+    if (ids.size === 0 && !pkgSnap.exists) return res.status(404).json({ error: "Paket ne obstaja." });
+
+    const members: { id: string; ref: any; data: any }[] = [];
+    for (const id of ids) {
+      const ref = adminDb.collection('auctions').doc(id);
+      const snap = await ref.get();
+      if (!snap.exists) continue;
+      const data: any = snap.data() || {};
+      if ((data.seller_id || data.sellerId) !== userId) return res.status(403).json({ error: "Nimate pravic za izbris tega paketa." });
+      members.push({ id, ref, data });
+    }
+    // Deutscher Kommentar: Abgelaufene Auktionen zuerst abschliessen, damit der Status aktuell ist
+    for (const m of members) {
+      const rawEnd = m.data.end_time || m.data.endTime;
+      if (rawEnd && new Date(rawEnd).getTime() <= Date.now() && m.data.status === 'active') {
+        await finalizeAuction(m.id).catch(() => null);
+        const fresh = await m.ref.get();
+        m.data = fresh.data() || m.data;
+      }
+    }
+    for (const m of members) {
+      const blocker = await getAuctionDeleteBlocker(m.id, m.data);
+      if (blocker) return res.status(400).json({ error: `Paketa ni mogoče izbrisati: ${blocker}` });
+    }
+    for (const m of members) {
+      await adminDb.recursiveDelete(m.ref);
+      await adminDb.recursiveDelete(adminDb.collection('auctions_private').doc(m.id)).catch(() => null);
+    }
+    // Deutscher Kommentar: Nicht bezahlte Sammel-Dokumente des Pakets mitloeschen
+    try {
+      const bundles = await adminDb.collection('auctions').where('bundle_package_id', '==', packageId).get();
+      for (const b of bundles.docs) {
+        if ((b.data() || {}).payment_status !== 'paid') await adminDb.recursiveDelete(b.ref);
+      }
+    } catch (bErr: any) { console.warn('[packages/delete] bundle cleanup failed:', bErr?.message); }
+    await adminDb.recursiveDelete(pkgRef).catch(() => null);
+    return res.json({ success: true, deleted: members.length, message: "Paket je izbrisan." });
+  } catch (err: any) {
+    console.error('Error in /api/packages/delete:', err);
+    return res.status(500).json({ error: "Paketa ni bilo mogoče izbrisati." });
+  }
+});
+
 // 5. GET /api/transactions/partner-info?auction_id=...
 app.get("/api/transactions/partner-info", async (req, res) => {
   try {
@@ -10809,9 +11838,7 @@ app.post("/api/messages/send", async (req, res) => {
 
     const userDoc = await safeGetDoc(adminDb.collection('users').doc(uid));
     const userData = userDoc.data() || {};
-    if (userData.isBlocked) {
-      return res.status(403).json({ error: "Vaš račun je začasno blokiran." });
-    }
+    // Deutscher Kommentar: Gesperrte Nutzer (3 Strikes) duerfen bereits gewonnene Auktionen weiterhin bezahlen - die Sperre gilt nur fuer neue Gebote
     try {
       await assertVerifiedUser(uid, userData);
     } catch (verErr: any) {
@@ -10819,6 +11846,55 @@ app.post("/api/messages/send", async (req, res) => {
     }
 
     const { auction_id, content: rawContent, image_url } = req.body;
+
+    // Deutscher Kommentar: Antwort im Support-Gespraech (Plattform <-> Nutzer), z. B. wenn der Admin zusaetzliche Angaben zu einer Reklamation verlangt
+    const supportConvId = typeof req.body?.conversation_id === 'string' && req.body.conversation_id.startsWith('support_') ? req.body.conversation_id : null;
+    if (supportConvId) {
+      const sConvSnap = await safeGetDoc(adminDb.collection('conversations').doc(supportConvId));
+      const sConv: any = sConvSnap.exists() ? (sConvSnap.data() || {}) : null;
+      if (!sConv || sConv.kind !== 'support' || sConv.support_user_id !== uid) {
+        return res.status(403).json({ error: "Nimate dostopa do tega pogovora." });
+      }
+      const sContent = String(rawContent || '').trim();
+      const sImage = String(image_url || '').trim();
+      if (!sContent && !sImage) return res.status(400).json({ error: "Sporočilo mora vsebovati besedilo ali sliko." });
+      if (sContent.length > 2000) return res.status(400).json({ error: "Besedilo sporočila je predolgo (največ 2000 znakov)." });
+      if (sImage && !(sImage.startsWith("https://firebasestorage.googleapis.com/") || sImage.startsWith("https://storage.googleapis.com/"))) {
+        return res.status(400).json({ error: "Naslov slike ni veljaven." });
+      }
+      if (chatRatelimit) {
+        try {
+          const { success } = await chatRatelimit.limit(`chat_limit_${uid}`);
+          if (!success) return res.status(429).json({ error: "Presegli ste omejitev pošiljanja sporočil. Poskusite ponovno čez eno minuto." });
+        } catch (limErr) {}
+      }
+      const out = await writeSupportMessage({ auctionId: sConv.auction_id, userId: uid, content: sContent, fromPlatform: false, imageUrl: sImage || undefined });
+      // Deutscher Kommentar: Offene Rueckfrage gilt als beantwortet; Admin erhaelt einen Hinweis
+      try {
+        const txQ = await safeGetDocs(adminDb.collection('transactions').where('auction_id', '==', sConv.auction_id).limit(1));
+        if (!txQ.empty) {
+          const txD: any = txQ.docs[0].data() || {};
+          const targetUid = txD.dispute_info_target === 'buyer' ? txD.buyer_id : txD.seller_id;
+          if (txD.dispute_info_open && targetUid === uid) {
+            await txQ.docs[0].ref.update({ dispute_info_open: false, dispute_info_answered_at: out.created_at });
+          }
+          await adminDb.collection('admin_alerts').add({
+            type: 'SUPPORT_REPLY',
+            user_id: uid,
+            transaction_id: txQ.docs[0].id,
+            auction_id: sConv.auction_id,
+            preview: sContent.substring(0, 200),
+            created_at: out.created_at
+          });
+          const whoS = txD.buyer_id === uid ? 'Kupec' : 'Prodajalec';
+          await notifyAdmins({ auctionId: sConv.auction_id, excludeUid: uid, message: `${whoS} je odgovoril v pogovoru s podporo: ${sContent ? sContent.substring(0, 140) : '[slika]'}` });
+        }
+      } catch (aErr: any) {
+        console.warn('[messages/send] support follow-up failed:', aErr?.message);
+      }
+      return res.json({ id: out.id, created_at: out.created_at });
+    }
+
     if (!auction_id) {
       return res.status(400).json({ error: "Manjka ID dražbe (auction_id)." });
     }
@@ -11141,6 +12217,35 @@ app.post("/api/admin/orders/:id/resolve-dispute", async (req, res) => {
       });
     }
 
+    // Deutscher Kommentar: Rueckfrage ist mit der Entscheidung erledigt; beide Seiten erhalten eine Benachrichtigung auf der Seite
+    try {
+      await txRef.update({ dispute_info_open: false, dispute_resolved_at: new Date().toISOString() });
+      const aSnapR = await safeGetDoc(adminDb.collection('auctions').doc(tx.auction_id || '_'));
+      const aR: any = aSnapR.exists() ? (aSnapR.data() || {}) : {};
+      const common = {
+        auctionId: tx.auction_id,
+        auctionTitle: aR?.title?.SLO || 'Predmet dražbe',
+        imageUrl: normalizeAuctionImage(aR?.images?.[0]) || '',
+        price: Number(tx.item_price || 0)
+      };
+      await createNotification({
+        emailed: true, userId: tx.buyer_id, type: 'dispute_update', ...common,
+        message: decision === 'refund_buyer'
+          ? 'Pritožba je zaključena v vašo korist. Znesek vam vrnemo v celoti.'
+          : 'Pritožba je zaključena. Dokazi prodajalca so zadoščali, zato je znesek sproščen prodajalcu.',
+        target: 'winnings'
+      });
+      await createNotification({
+        emailed: true, userId: tx.seller_id, type: 'dispute_update', ...common,
+        message: decision === 'refund_buyer'
+          ? 'Pritožba je zaključena. Dokazi niso zadoščali, zato je znesek vrnjen kupcu.'
+          : 'Pritožba je zaključena v vašo korist. Znesek je sproščen za izplačilo.',
+        target: 'sold'
+      });
+    } catch (nErr: any) {
+      console.warn('[resolve-dispute] notifications failed:', nErr?.message);
+    }
+
     try {
       if (process.env.RESEND_API_KEY) {
         // Send email to buyer
@@ -11154,7 +12259,8 @@ app.post("/api/admin/orders/:id/resolve-dispute", async (req, res) => {
             html: `<p>Pozdravljeni,</p>
                    <p>Spor glede vašega naročila <strong>${id}</strong> je bil razrešen.</p>
                    <p><strong>Odločitev:</strong> ${decision === 'refund_buyer' ? 'Vračilo kupcu (vam).' : 'Sredstva sproščena prodajalcu.'}</p>
-                   <p>Opomba administratorja: ${note || '/'}</p>`
+                   <p>Opomba administratorja: ${note || '/'}</p>
+                   <p style="text-align:center;margin:24px 0 8px 0;"><a data-btn href="${getBaseAppUrl()}/moje-zmage?status=${tx.auction_id}">Odpri status naročila</a></p>`
           });
         }
 
@@ -11169,7 +12275,8 @@ app.post("/api/admin/orders/:id/resolve-dispute", async (req, res) => {
             html: `<p>Pozdravljeni,</p>
                    <p>Spor glede vašega prodanega predmeta v naročilu <strong>${id}</strong> je bil razrešen.</p>
                    <p><strong>Odločitev:</strong> ${decision === 'refund_buyer' ? 'Vračilo kupcu.' : 'Izplačilo sproščeno prodajalcu (vam).'}</p>
-                   <p>Opomba administratorja: ${note || '/'}</p>`
+                   <p>Opomba administratorja: ${note || '/'}</p>
+                   <p style="text-align:center;margin:24px 0 8px 0;"><a data-btn href="${getBaseAppUrl()}/prodano?status=${tx.auction_id}">Odpri status naročila</a></p>`
           });
         }
       }
@@ -11317,11 +12424,11 @@ app.post("/api/admin/accounting/backfill", async (req, res) => {
       if (!invoiceNo) continue;
 
       const existingAcc = await safeGetDoc(adminDb.collection('accounting_documents').doc(invoiceNo));
-      if (existingAcc.exists) continue;
+      if (existingAcc.exists()) continue;
 
       try {
         const userDoc = await safeGetDoc(adminDb.collection('users').doc(data.user_id));
-        const userData = userDoc.exists ? userDoc.data() : {};
+        const userData = userDoc.exists() ? userDoc.data() : {};
         const amountTotal = Number(data.amount || 20);
 
         const isCompany = userData.company_status === 'company' || userData.user_type === 'business' || Boolean(userData.company_name);
@@ -11375,7 +12482,7 @@ app.post("/api/admin/accounting/backfill", async (req, res) => {
 
       try {
         const txSnap = await safeGetDoc(adminDb.collection('transactions').doc(txId));
-        if (!txSnap.exists) continue;
+        if (!txSnap.exists()) continue;
         const txData = txSnap.data();
 
         const sInvNo = txData.sales_invoice_no;
@@ -11383,7 +12490,7 @@ app.post("/api/admin/accounting/backfill", async (req, res) => {
         if (!sInvNo || !cInvNo) continue;
 
         const aucSnap = await safeGetDoc(adminDb.collection('auctions').doc(data.auction_id || txData.auction_id));
-        const aucData = aucSnap.exists ? aucSnap.data() : {};
+        const aucData = aucSnap.exists() ? aucSnap.data() : {};
 
         const buyerSnapshot = txData.buyer_snapshot || {};
         const sellerSnapshot = txData.seller_snapshot || {};
@@ -11391,7 +12498,7 @@ app.post("/api/admin/accounting/backfill", async (req, res) => {
 
         // SALES archivieren, falls noch nicht vorhanden
         const existingSales = await safeGetDoc(adminDb.collection('accounting_documents').doc(sInvNo));
-        if (!existingSales.exists) {
+        if (!existingSales.exists()) {
           const itemPrice = Number(transactionRecord.item_price ?? (transactionRecord.amount_total || 0));
           const salesGrossCents = transactionRecord.item_cents ?? Math.round(itemPrice * 100);
 
@@ -11431,7 +12538,7 @@ app.post("/api/admin/accounting/backfill", async (req, res) => {
 
         // COMMISSION archivieren, falls noch nicht vorhanden
         const existingComm = await safeGetDoc(adminDb.collection('accounting_documents').doc(cInvNo));
-        if (!existingComm.exists) {
+        if (!existingComm.exists()) {
           const itemPrice = Number(transactionRecord.item_price ?? (transactionRecord.amount_total || 0));
           const commNetCents = Math.round(Number(transactionRecord.platform_fee ?? ((itemPrice * 0.10) / 1.22)) * 100);
           const commVatRate = transactionRecord.vat_rate !== undefined ? Number(transactionRecord.vat_rate) : 22;
@@ -11559,7 +12666,7 @@ app.get("/api/admin/accounting/file", async (req, res) => {
   try {
     const docRef = adminDb.collection('accounting_documents').doc(invoiceNo);
     const docSnap = await safeGetDoc(docRef);
-    if (!docSnap.exists) {
+    if (!docSnap.exists()) {
       return res.status(404).json({ error: "Račun v arhivu ni bil najden." });
     }
 
@@ -11583,7 +12690,7 @@ app.get("/api/admin/accounting/file", async (req, res) => {
     if (!pdfBuffer) {
       if (data.type === 'SUBSCRIPTION') {
         const userDoc = await safeGetDoc(adminDb.collection('users').doc(data.buyer_id));
-        const userData = userDoc.exists ? userDoc.data() : {};
+        const userData = userDoc.exists() ? userDoc.data() : {};
         pdfBuffer = await generateSubscriptionInvoicePDF({
           invoiceNo,
           user: userData,
@@ -11593,9 +12700,9 @@ app.get("/api/admin/accounting/file", async (req, res) => {
         });
       } else {
         const txSnap = await safeGetDoc(adminDb.collection('transactions').doc(data.transaction_id));
-        const txData = txSnap.exists ? txSnap.data() : {};
+        const txData = txSnap.exists() ? txSnap.data() : {};
         const aucSnap = await safeGetDoc(adminDb.collection('auctions').doc(data.auction_id || txData.auction_id));
-        const aucData = aucSnap.exists ? aucSnap.data() : {};
+        const aucData = aucSnap.exists() ? aucSnap.data() : {};
         const part = data.type === 'COMMISSION' ? 'commission' : 'sales';
         pdfBuffer = await generateInvoicePDF(
           { id: data.transaction_id, ...txData },
@@ -11688,7 +12795,7 @@ app.get("/api/admin/accounting/export", async (req, res) => {
         try {
           if (item.type === 'SUBSCRIPTION') {
             const userDoc = await safeGetDoc(adminDb.collection('users').doc(item.buyer_id));
-            const userData = userDoc.exists ? userDoc.data() : {};
+            const userData = userDoc.exists() ? userDoc.data() : {};
             pdfBuffer = await generateSubscriptionInvoicePDF({
               invoiceNo: item.invoice_no,
               user: userData,
@@ -11698,9 +12805,9 @@ app.get("/api/admin/accounting/export", async (req, res) => {
             });
           } else {
             const txSnap = await safeGetDoc(adminDb.collection('transactions').doc(item.transaction_id));
-            const txData = txSnap.exists ? txSnap.data() : {};
+            const txData = txSnap.exists() ? txSnap.data() : {};
             const aucSnap = await safeGetDoc(adminDb.collection('auctions').doc(item.auction_id || txData.auction_id));
-            const aucData = aucSnap.exists ? aucSnap.data() : {};
+            const aucData = aucSnap.exists() ? aucSnap.data() : {};
             const part = item.type === 'COMMISSION' ? 'commission' : 'sales';
             pdfBuffer = await generateInvoicePDF(
               { id: item.transaction_id, ...txData },
@@ -11763,67 +12870,161 @@ async function requireAdminForAccounting(req: any, res: any): Promise<string | n
   return uid;
 }
 
+// Deutscher Kommentar: Werte einer Provisionsrechnung aus der Transaktion berechnen (gleiche Formel wie bei der Zahlung)
+function commissionAmountsFromTx(tx: any) {
+  const itemPrice = Number(tx?.item_price ?? (tx?.amount_total || 0));
+  const netCents = Math.round(Number(tx?.platform_fee ?? ((itemPrice * 0.10) / 1.22)) * 100);
+  const vatRate = tx?.vat_rate !== undefined ? Number(tx.vat_rate) : 22;
+  const vatCents = Math.round(Number(tx?.vat_amount ?? ((netCents / 100) * (vatRate / 100))) * 100);
+  return { netCents, vatRate, vatCents, grossCents: netCents + vatCents };
+}
+
+// Deutscher Kommentar: Transaktion zu einer Provisionsrechnungsnummer finden
+async function findTxByCommissionNo(invoiceNo: string): Promise<any | null> {
+  const snap = await adminDb.collection('transactions').where('commission_invoice_no', '==', invoiceNo).limit(1).get();
+  if (snap.empty) return null;
+  const d = snap.docs[0];
+  return { id: d.id, ...(d.data() || {}) };
+}
+
+// Deutscher Kommentar: PDF einer Provisionsrechnung laden - zuerst aus dem Archiv, sonst aus der Transaktion neu erzeugen
+async function loadCommissionPdf(invoiceNo: string): Promise<{ pdf: Buffer | null; doc: any | null; tx: any | null }> {
+  const docSnap = await safeGetDoc(adminDb.collection('accounting_documents').doc(invoiceNo));
+  const doc: any = docSnap.exists() ? { id: invoiceNo, ...(docSnap.data() || {}) } : null;
+  if (doc && doc.type !== 'COMMISSION') return { pdf: null, doc: null, tx: null };
+  let pdf: Buffer | null = null;
+  if (doc?.storage_path) {
+    try {
+      const bucketName = process.env.FIREBASE_STORAGE_BUCKET || 'drazbesi.firebasestorage.app';
+      const [buf] = await getAdminStorage().bucket(bucketName).file(doc.storage_path).download();
+      pdf = buf;
+    } catch (e) {}
+  }
+  let tx: any = null;
+  if (doc?.transaction_id) {
+    const txSnap = await safeGetDoc(adminDb.collection('transactions').doc(doc.transaction_id));
+    if (txSnap.exists()) tx = { id: doc.transaction_id, ...(txSnap.data() || {}) };
+  }
+  if (!tx) tx = await findTxByCommissionNo(invoiceNo);
+  if (!pdf && tx) {
+    const aucSnap = await safeGetDoc(adminDb.collection('auctions').doc(tx.auction_id || doc?.auction_id || '_'));
+    pdf = await generateInvoicePDF(tx, tx.buyer_snapshot || {}, tx.seller_snapshot || {}, aucSnap.exists() ? aucSnap.data() : {}, tx.sales_invoice_no, invoiceNo, 'commission');
+  }
+  return { pdf, doc, tx };
+}
+
 // GET /api/admin/accounting/commission-invoices
-// Deutscher Kommentar: Alle Provisionsrechnungen (PROV-...) an einem Ort, angereichert mit Kaeufer, Auktion und Zahlungsdaten; Filter laufen im Client
+// Deutscher Kommentar: Alle Provisionsrechnungen (PROV-...) an einem Ort. Quelle der Wahrheit sind die Transaktionen mit Rechnungsnummer;
+// fehlende Archiv-Eintraege werden dabei nachgetragen (frueher wurde wegen eines Fehlers nie archiviert).
 app.get("/api/admin/accounting/commission-invoices", async (req, res) => {
   if (!(await requireAdminForAccounting(req, res))) return;
   try {
-    const snap = await adminDb.collection('accounting_documents').where('type', '==', 'COMMISSION').get();
-    const docs: any[] = snap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
-    docs.sort((a, b) => new Date(b.issued_at || b.created_at).getTime() - new Date(a.issued_at || a.created_at).getTime());
+    const [accSnap, txSnap] = await Promise.all([
+      adminDb.collection('accounting_documents').where('type', '==', 'COMMISSION').get(),
+      adminDb.collection('transactions').where('commission_invoice_no', '>', '').get()
+    ]);
+    const accByNo = new Map<string, any>();
+    accSnap.docs.forEach((d: any) => accByNo.set(d.id, { id: d.id, ...(d.data() || {}) }));
+    const txByNo = new Map<string, any>();
+    txSnap.docs.forEach((d: any) => { const x = d.data() || {}; if (x.commission_invoice_no) txByNo.set(String(x.commission_invoice_no), { id: d.id, ...x }); });
 
     const userCache = new Map<string, any>();
-    const txCache = new Map<string, any>();
     const aucCache = new Map<string, any>();
     const getCached = async (cache: Map<string, any>, col: string, id: string) => {
       if (!id) return {};
       if (!cache.has(id)) {
-        const p = safeGetDoc(adminDb.collection(col).doc(id)).then((x: any) => (x.exists ? x.data() : {})).catch(() => ({}));
+        const p = safeGetDoc(adminDb.collection(col).doc(id)).then((x: any) => (x.exists() ? (x.data() || {}) : {})).catch(() => ({}));
         cache.set(id, p);
       }
       return cache.get(id);
     };
 
+    const allNos = Array.from(new Set([...accByNo.keys(), ...txByNo.keys()]));
     const rows: any[] = [];
+    let healed = 0;
     // Deutscher Kommentar: In Bloecken von 20 laden, damit Firestore nicht ueberlastet wird
-    for (let i = 0; i < docs.length; i += 20) {
-      const chunk = docs.slice(i, i + 20);
-      const part = await Promise.all(chunk.map(async (d) => {
-        const [buyer, tx, auc] = await Promise.all([
-          getCached(userCache, 'users', d.buyer_id),
-          getCached(txCache, 'transactions', d.transaction_id),
-          getCached(aucCache, 'auctions', d.auction_id)
-        ]);
+    for (let i = 0; i < allNos.length; i += 20) {
+      const chunk = allNos.slice(i, i + 20);
+      const part = await Promise.all(chunk.map(async (no) => {
+        const d = accByNo.get(no) || null;
+        const tx = txByNo.get(no) || null;
+        const buyerId = d?.buyer_id || tx?.buyer_id || '';
+        const auctionId = d?.auction_id || tx?.auction_id || '';
+        const [buyer, auc] = await Promise.all([getCached(userCache, 'users', buyerId), getCached(aucCache, 'auctions', auctionId)]);
+        const amounts = d
+          ? { netCents: d.net_cents || 0, vatCents: d.vat_cents || 0, grossCents: d.gross_cents || 0, vatRate: d.vat_rate ?? 22 }
+          : commissionAmountsFromTx(tx);
+        const issuedAt = d?.issued_at || auc?.paid_at || tx?.paid_at || tx?.created_at || '';
+
+        // Deutscher Kommentar: Fehlenden Archiv-Eintrag nachtragen (hoechstens 15 pro Aufruf, damit die Anfrage schnell bleibt)
+        let archived = !!d;
+        if (!d && tx && healed < 15) {
+          healed++;
+          try {
+            const pdf = await generateInvoicePDF(tx, tx.buyer_snapshot || {}, tx.seller_snapshot || {}, auc || {}, tx.sales_invoice_no, no, 'commission');
+            await archiveAccountingDocument({
+              type: 'COMMISSION', invoiceNo: no, issuedAt: issuedAt || new Date(), pdfBuffer: pdf,
+              netCents: amounts.netCents, vatCents: amounts.vatCents, grossCents: amounts.grossCents, vatRate: amounts.vatRate,
+              buyerId, sellerId: '', transactionId: tx.id, auctionId, issuer: 'platform'
+            });
+            archived = true;
+          } catch (healErr: any) {
+            console.error(`[commission-invoices] Nachtrag fehlgeschlagen fuer ${no}:`, healErr?.message);
+          }
+        }
+
+        const snapBuyer = tx?.buyer_snapshot || {};
         const title = auc?.title?.SLO || auc?.title?.EN || (typeof auc?.title === 'string' ? auc.title : '');
+        const txStatus = String(tx?.status || '').toLowerCase();
         return {
-          id: d.id,
-          invoice_no: d.invoice_no,
-          issued_at: d.issued_at,
-          net_cents: d.net_cents || 0,
-          vat_cents: d.vat_cents || 0,
-          gross_cents: d.gross_cents || 0,
-          vat_rate: d.vat_rate ?? 22,
-          buyer_id: d.buyer_id || '',
-          buyer_name: getCustomerFullName(buyer) || buyer?.company_name || '',
-          buyer_email: buyer?.email || '',
-          buyer_tax_id: buyer?.tax_id || buyer?.vat_id || '',
+          id: no,
+          invoice_no: no,
+          issued_at: issuedAt,
+          net_cents: amounts.netCents,
+          vat_cents: amounts.vatCents,
+          gross_cents: amounts.grossCents,
+          vat_rate: amounts.vatRate,
+          buyer_id: buyerId,
+          buyer_name: getCustomerFullName(buyer) || buyer?.company_name || getCustomerFullName(snapBuyer) || '',
+          buyer_email: buyer?.email || snapBuyer?.email || '',
+          buyer_tax_id: buyer?.tax_id || buyer?.vat_id || snapBuyer?.tax_id || '',
           seller_id: auc?.seller_id || auc?.sellerId || tx?.seller_id || '',
-          auction_id: d.auction_id || '',
+          auction_id: auctionId,
           auction_title: title,
-          transaction_id: d.transaction_id || '',
+          transaction_id: d?.transaction_id || tx?.id || '',
           sales_invoice_no: tx?.sales_invoice_no || '',
           payment_method: tx?.payment_method || tx?.payment_type || '',
           item_price: Number(tx?.item_price ?? tx?.amount_total ?? 0),
           promo_code: tx?.promo_code || '',
-          status: 'PLAČANO'
+          status: txStatus.includes('refund') ? 'VRAČILO' : 'PLAČANO',
+          archived
         };
       }));
       rows.push(...part);
     }
+    rows.sort((a, b) => new Date(b.issued_at || 0).getTime() - new Date(a.issued_at || 0).getTime());
     return res.json({ invoices: rows, count: rows.length });
   } catch (err: any) {
     console.error('Error in /api/admin/accounting/commission-invoices:', err);
     return res.status(500).json({ error: err.message || 'Napaka pri nalaganju provizijskih računov' });
+  }
+});
+
+// GET /api/admin/accounting/commission-file?invoice_no=PROV-...
+// Deutscher Kommentar: Einzelnes Provisionsrechnungs-PDF, auch wenn es (noch) nicht im Archiv liegt
+app.get("/api/admin/accounting/commission-file", async (req, res) => {
+  if (!(await requireAdminForAccounting(req, res))) return;
+  try {
+    const no = String(req.query.invoice_no || '');
+    if (!/^PROV-[\w-]+$/.test(no)) return res.status(400).json({ error: "Neveljavna številka računa." });
+    const { pdf } = await loadCommissionPdf(no);
+    if (!pdf) return res.status(404).json({ error: "Račun ni bil najden." });
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="racun_${no}.pdf"`);
+    return res.send(pdf);
+  } catch (err: any) {
+    console.error('Error in /api/admin/accounting/commission-file:', err);
+    return res.status(500).json({ error: err.message || 'Napaka pri prenosu računa' });
   }
 });
 
@@ -11832,42 +13033,32 @@ app.get("/api/admin/accounting/commission-invoices", async (req, res) => {
 app.post("/api/admin/accounting/export-selected", async (req, res) => {
   if (!(await requireAdminForAccounting(req, res))) return;
   try {
-    const nos: string[] = Array.isArray(req.body?.invoice_nos) ? req.body.invoice_nos.map((x: any) => String(x)).filter(Boolean) : [];
+    const nos: string[] = Array.isArray(req.body?.invoice_nos) ? req.body.invoice_nos.map((x: any) => String(x)).filter((x: string) => /^PROV-[\w-]+$/.test(x)) : [];
     if (nos.length === 0) return res.status(400).json({ error: "Ni izbranih računov." });
     if (nos.length > 300) return res.status(400).json({ error: "Naenkrat lahko izvozite največ 300 računov. Zožite filter." });
 
     const zip = new JSZip();
-    const storage = getAdminStorage();
-    const bucketName = process.env.FIREBASE_STORAGE_BUCKET || 'drazbesi.firebasestorage.app';
     const q = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
     const eur = (c: number) => (Number(c || 0) / 100).toFixed(2).replace('.', ',');
     let csv = '﻿"Številka";"Datum";"Neto (€)";"DDV (€)";"Bruto (€)";"Stopnja DDV (%)";"Kupec ID";"Dražba ID";"Transakcija ID"\r\n';
 
     for (const no of nos) {
-      const snap = await safeGetDoc(adminDb.collection('accounting_documents').doc(no));
-      if (!snap.exists) continue;
-      const item: any = { id: snap.id, ...snap.data() };
-      if (item.type !== 'COMMISSION') continue;
-      let pdf: Buffer | null = null;
-      if (item.storage_path) {
-        try {
-          const [buf] = await storage.bucket(bucketName).file(item.storage_path).download();
-          pdf = buf;
-        } catch (e) {}
+      let loaded: Awaited<ReturnType<typeof loadCommissionPdf>>;
+      try {
+        loaded = await loadCommissionPdf(no);
+      } catch (e: any) {
+        console.error(`[export-selected] Laden fehlgeschlagen fuer ${no}:`, e?.message);
+        continue;
       }
-      if (!pdf) {
-        try {
-          const txSnap = await safeGetDoc(adminDb.collection('transactions').doc(item.transaction_id));
-          const txData: any = txSnap.exists ? txSnap.data() : {};
-          const aucSnap = await safeGetDoc(adminDb.collection('auctions').doc(item.auction_id || txData.auction_id));
-          pdf = await generateInvoicePDF({ id: item.transaction_id, ...txData }, txData.buyer_snapshot || {}, txData.seller_snapshot || {}, aucSnap.exists ? aucSnap.data() : {}, txData.sales_invoice_no, item.invoice_no, 'commission');
-        } catch (e: any) {
-          console.error(`[export-selected] Regenerierung fehlgeschlagen fuer ${no}:`, e.message);
-        }
-      }
-      if (pdf) zip.file(`racun_${item.invoice_no}.pdf`, pdf);
-      const dateStr = item.issued_at ? new Date(item.issued_at).toLocaleDateString('sl-SI') : '';
-      csv += [q(item.invoice_no), q(dateStr), q(eur(item.net_cents)), q(eur(item.vat_cents)), q(eur(item.gross_cents)), q(item.vat_rate ?? 22), q(item.buyer_id), q(item.auction_id), q(item.transaction_id)].join(';') + '\r\n';
+      const { pdf, doc, tx } = loaded;
+      if (!doc && !tx) continue;
+      if (pdf) zip.file(`racun_${no}.pdf`, pdf);
+      const am = doc
+        ? { netCents: doc.net_cents || 0, vatCents: doc.vat_cents || 0, grossCents: doc.gross_cents || 0, vatRate: doc.vat_rate ?? 22 }
+        : commissionAmountsFromTx(tx);
+      const issued = doc?.issued_at || tx?.paid_at || tx?.created_at || '';
+      const dateStr = issued ? new Date(issued).toLocaleDateString('sl-SI') : '';
+      csv += [q(no), q(dateStr), q(eur(am.netCents)), q(eur(am.vatCents)), q(eur(am.grossCents)), q(am.vatRate), q(doc?.buyer_id || tx?.buyer_id || ''), q(doc?.auction_id || tx?.auction_id || ''), q(doc?.transaction_id || tx?.id || '')].join(';') + '\r\n';
     }
     zip.file('pregled.csv', csv);
     const buf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
@@ -12313,6 +13504,119 @@ app.get("/api/admin/alerts", async (req, res) => {
   }
 });
 
+// Deutscher Kommentar: Transaktion ueber ID oder Auktions-ID finden (Admin-Endpunkte fuer Reklamationen)
+async function findDisputeTx(id: string): Promise<{ ref: any; data: any } | null> {
+  let txRef = adminDb.collection('transactions').doc(id);
+  let txDoc = await safeGetDoc(txRef);
+  if (!txDoc.exists()) {
+    const qSnap = await safeGetDocs(adminDb.collection('transactions').where('auction_id', '==', id).limit(1));
+    if (qSnap.empty) return null;
+    txDoc = qSnap.docs[0];
+    txRef = txDoc.ref;
+  }
+  return { ref: txRef, data: txDoc.data() || {} };
+}
+
+// POST /api/admin/orders/:id/request-info
+// Deutscher Kommentar: Admin verlangt zusaetzliche Nachweise/Angaben; es entsteht ein Gespraech mit dem Nutzer im Chat (Absender: Plattform)
+app.post("/api/admin/orders/:id/request-info", async (req, res) => {
+  let uid: string;
+  try {
+    uid = await authenticateFirebaseUser(req);
+  } catch (authErr: any) {
+    return res.status(401).json({ error: authErr.message || 'Unauthorized' });
+  }
+  if (!(await isAdminUser(uid))) return res.status(403).json({ error: "Nimate administratorskih pravic." });
+  try {
+    const target = req.body?.target === 'buyer' ? 'buyer' : 'seller';
+    const message = String(req.body?.message || '').trim();
+    if (message.length < 5) return res.status(400).json({ error: "Vpišite sporočilo (vsaj 5 znakov)." });
+    if (message.length > 2000) return res.status(400).json({ error: "Sporočilo je predolgo (največ 2000 znakov)." });
+    const found = await findDisputeTx(req.params.id);
+    if (!found) return res.status(404).json({ error: "Naročilo ne obstaja." });
+    const tx = found.data;
+    const targetUid = target === 'buyer' ? tx.buyer_id : tx.seller_id;
+    if (!targetUid || !tx.auction_id) return res.status(400).json({ error: "Naročilo nima potrebnih podatkov." });
+    const nowIso = new Date().toISOString();
+    const out = await writeSupportMessage({ auctionId: tx.auction_id, userId: targetUid, content: message, fromPlatform: true });
+    if (String(tx.status || '').toUpperCase() === 'DISPUTED') {
+      await found.ref.update({ dispute_info_open: true, dispute_info_target: target, dispute_info_requested_at: nowIso });
+    }
+    const aSnap = await safeGetDoc(adminDb.collection('auctions').doc(tx.auction_id));
+    const a: any = aSnap.exists() ? (aSnap.data() || {}) : {};
+    const title = a?.title?.SLO || a?.title?.EN || 'Predmet dražbe';
+    try {
+      await createNotification({ emailed: true,
+        userId: targetUid,
+        type: 'support_message',
+        auctionId: tx.auction_id,
+        auctionTitle: title,
+        imageUrl: normalizeAuctionImage(a?.images?.[0]) || '',
+        price: Number(tx.item_price || 0),
+        message: 'Dražbenik.si potrebuje dodatne informacije glede pritožbe. Odgovorite v sporočilih.',
+        target: 'messages'
+      });
+    } catch (nErr: any) {
+      console.warn('[request-info] notification failed:', nErr?.message);
+    }
+    try {
+      if (process.env.RESEND_API_KEY) {
+        const uDoc = await safeGetDoc(adminDb.collection('users').doc(targetUid));
+        const u: any = uDoc.data() || {};
+        if (u.email) {
+          const safe = (v: string) => v.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' } as any)[c]);
+          await new Resend(process.env.RESEND_API_KEY).emails.send({
+            from: process.env.EMAIL_FROM || 'dražbenik.si <obvestila@drazbenik.si>',
+            to: u.email,
+            subject: `Potrebujemo dodatne informacije: ${title} - dražbenik.si`,
+            html: `<p>Pozdravljeni,</p>
+                   <p>pri obravnavi pritožbe za dražbo <strong>${safe(title)}</strong> potrebujemo dodatne informacije ali dokaze.</p>
+                   <p><strong>Sporočilo ekipe Dražbenik.si:</strong></p>
+                   <blockquote>${safe(message).replace(/\n/g, '<br>')}</blockquote>
+                   <p>Odgovorite v sporočilih na platformi. Po potrebi lahko priložite tudi fotografije.</p>
+                   <p style="text-align:center;margin:24px 0 8px 0;"><a data-btn href="${getBaseAppUrl()}/sporocila?id=${out.conversationId}">Odpri pogovor in odgovori</a></p>`
+          });
+        }
+      }
+    } catch (emErr: any) {
+      console.error('[request-info] email failed:', emErr?.message);
+    }
+    return res.json({ success: true, conversation_id: out.conversationId });
+  } catch (err: any) {
+    console.error('[request-info]', err);
+    return res.status(500).json({ error: err.message || 'Napaka pri pošiljanju zahteve.' });
+  }
+});
+
+// GET /api/admin/support/thread?auction_id=..&user_id=..
+// Deutscher Kommentar: Verlauf des Support-Gespraechs fuer den Admin
+app.get("/api/admin/support/thread", async (req, res) => {
+  let uid: string;
+  try {
+    uid = await authenticateFirebaseUser(req);
+  } catch (authErr: any) {
+    return res.status(401).json({ error: authErr.message || 'Unauthorized' });
+  }
+  if (!(await isAdminUser(uid))) return res.status(403).json({ error: "Nimate administratorskih pravic." });
+  try {
+    const auctionId = String(req.query.auction_id || '');
+    const userId = String(req.query.user_id || '');
+    if (!auctionId || !userId) return res.status(400).json({ error: "Manjkajo podatki." });
+    const convId = supportConversationId(auctionId, userId);
+    const snap = await safeGetDocs(adminDb.collection('messages').where('conversation_id', '==', convId).limit(300));
+    const messages = snap.docs.map((d: any) => {
+      const m: any = d.data() || {};
+      return { id: d.id, from_platform: m.sender_id === SUPPORT_SENDER_ID, content: m.content || '', image_url: m.image_url || null, created_at: m.created_at };
+    }).sort((x: any, y: any) => String(x.created_at || '').localeCompare(String(y.created_at || '')));
+    // Deutscher Kommentar: Ungelesen-Zaehler der Plattform zuruecksetzen
+    try { await adminDb.collection('conversations').doc(convId).set({ unread_counts: { [SUPPORT_SENDER_ID]: 0 } }, { merge: true }); } catch (e) {}
+    return res.json({ conversation_id: convId, messages });
+  } catch (err: any) {
+    console.error('[support/thread]', err);
+    return res.status(500).json({ error: err.message || 'Napaka pri nalaganju pogovora.' });
+  }
+});
+
 app.get("/api/admin/disputes", async (req, res) => {
   let uid: string;
   try {
@@ -12364,6 +13668,7 @@ app.get("/api/admin/disputes", async (req, res) => {
         reason: r.reason || '',
         difference: r.difference || tx.buyer_dispute_difference || null,
         buyer_photo_urls: await signStoragePaths(r.buyer_photos || tx.buyer_dispute_photos),
+        listing: r.listing_snapshot || (auction && auction.title ? buildListingSnapshot(auction) : null),
         delivery_method: tx.delivery_method || r.delivery_method || null,
         chargeback_open: tx.chargeback_open === true,
         chargeback_status: tx.chargeback_status || null,
@@ -12385,6 +13690,10 @@ app.get("/api/admin/disputes", async (req, res) => {
         seller_proof_note: tx.seller_proof_note || null,
         seller_proof_photo_urls: await signStoragePaths(tx.seller_proof_photos),
         seller_proof_at: tx.seller_proof_at || null,
+        info_open: tx.dispute_info_open === true,
+        info_target: tx.dispute_info_target || null,
+        info_requested_at: tx.dispute_info_requested_at || null,
+        info_answered_at: tx.dispute_info_answered_at || null,
         buyer: await loadUser(tx.buyer_id),
         seller: await loadUser(tx.seller_id)
       });

@@ -22,24 +22,22 @@ export const CategoryAttributesInput: React.FC<CategoryAttributesInputProps> = (
     const updated = { ...specifications };
 
     // Deutscher Kommentar: Aendert sich die Marke, wird das davon abhaengige Modell zurueckgesetzt
-    if (customText === undefined && specifications[key] !== (selectedValue === 'Drugo' ? '' : selectedValue)) {
+    if (customText === undefined && specifications[key] !== selectedValue) {
       definitions.forEach((d) => {
         if (d.optionsByParent?.parentKey === key) delete updated[d.key];
       });
     }
     
     if (selectedValue === 'Drugo') {
+      // Deutscher Kommentar: "Drugo" bleibt als Wert gespeichert, bis der Nutzer einen eigenen Text eingibt; leerer Text faellt wieder auf "Drugo" zurueck
       if (customText !== undefined) {
-        if (customText.trim() === '') {
-          // If empty custom text, remove or keep as Drugo
-          updated[key] = '';
-        } else {
-          updated[key] = customText.trim();
-        }
+        const cleaned = customText.replace(/^\s+/, '');
+        updated[key] = cleaned.trim() === '' ? 'Drugo' : cleaned;
       } else {
-        // Just selected 'Drugo', keep existing if it was already custom or empty
-        if (!updated[key] || getFieldOptions(definitions.find(d => d.key === key) as AttributeFieldDef, specifications).includes(updated[key])) {
-          updated[key] = '';
+        const def = definitions.find(d => d.key === key) as AttributeFieldDef;
+        const isCatalog = getFieldOptions(def, specifications).includes(updated[key]);
+        if (!updated[key] || isCatalog) {
+          updated[key] = 'Drugo';
         }
       }
     } else if (!selectedValue) {
@@ -151,14 +149,14 @@ export const CategoryAttributesInput: React.FC<CategoryAttributesInputProps> = (
                 <div className="mt-2 animate-in slide-in-from-top-1 fade-in duration-200">
                   <input
                     type="text"
-                    value={isCustomValue ? currentValue : ''}
+                    value={isCustomValue && currentValue !== 'Drugo' ? currentValue : ''}
                     placeholder={def.placeholder || `Vnesite vašo vrednost za ${def.label.toLowerCase()}...`}
                     onChange={(e) => handleFieldChange(def.key, 'Drugo', e.target.value)}
                     className="w-full bg-white border-2 border-[#FEBA4F] rounded-2xl py-3 px-4 font-bold text-sm text-[#0A1128] focus:ring-2 focus:ring-[#FEBA4F]/20 transition-all outline-none shadow-sm placeholder:text-slate-400 placeholder:font-normal"
-                    autoFocus={selectValue === 'Drugo' && !isCustomValue}
+                    autoFocus={currentValue === 'Drugo'}
                   />
                   <p className="text-[10px] font-semibold text-slate-400 mt-1 ml-2">
-                    Vpisana lastna vrednost bo prikazana na kartici in v podrobnostih dražbe.
+                    Vpišite lastno vrednost. Če polje pustite prazno, bo prikazano »Drugo«.
                   </p>
                 </div>
               )}

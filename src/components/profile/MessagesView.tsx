@@ -21,7 +21,7 @@ import {
   Star
 } from 'lucide-react';
 import { AuctionItem } from '../../types';
-import { useChat } from "../../context/ChatContext";
+import { useChat, convMatchesKey } from "../../context/ChatContext";
 import { auth } from "../../lib/firebase";
 import { LoadingButton } from '../ui/Common';
 import { toast } from 'sonner';
@@ -110,12 +110,13 @@ export const MessagesView: React.FC<{
   const effectiveUserId = userId || auth.currentUser?.uid || '';
 
   // Find active conversation
-  const currentChatConv = conversations.find(
-    c => c.auction.id === activeChat || c.id === activeChat || c.id === `conv_${activeChat}`
-  );
+  const currentChatConv = conversations.find(c => convMatchesKey(c, activeChat));
+  // Deutscher Kommentar: Gespraech mit der Plattform (Support) ist immer offen, unabhaengig vom Zahlungsstand
+  const isSupportChat = Boolean(currentChatConv?.isSupport);
 
   const isAuctionPaid = currentChatConv
-    ? currentChatConv.auction.payment_status === 'paid' ||
+    ? isSupportChat ||
+      currentChatConv.auction.payment_status === 'paid' ||
       (currentChatConv.auction as any).post_auction_status === 'paid'
     : false;
 
@@ -258,7 +259,7 @@ export const MessagesView: React.FC<{
                 </div>
                 <div>
                   <h2 className="text-xl font-black text-[#0A1128] uppercase tracking-tight">Sporočila</h2>
-                  <p className="text-[11px] font-bold text-slate-400">Osebni prevzemi predmeta</p>
+                  <p className="text-[11px] font-bold text-slate-400">Dogovori o prevzemu in pogovori s podporo</p>
                 </div>
               </div>
               {isConnecting && (
@@ -307,17 +308,17 @@ export const MessagesView: React.FC<{
                   ? `${c.user.first_name || c.user.firstName} ${c.user.last_name || c.user.lastName || ''}`.trim()
                   : c.user?.username || c.user?.email || 'Uporabnik';
 
-                const isActive = activeChat === c.auction.id || activeChat === c.id || activeChat === `conv_${c.auction.id}`;
+                const isActive = convMatchesKey(c, activeChat);
                 const isOnline = onlineUsers.has(c.otherUserId);
                 const title = c.auction.title[language as keyof typeof c.auction.title] || c.auction.title.SLO;
                 // Fuer geoeffneten Chat kein Badge anzeigen
                 const count = isActive ? 0 : (c.id ? (unreadCounts[c.id] || 0) : 0);
-                const convPaid = c.auction.payment_status === 'paid' || (c.auction as any).post_auction_status === 'paid';
+                const convPaid = c.isSupport || c.auction.payment_status === 'paid' || (c.auction as any).post_auction_status === 'paid';
 
                 return (
                   <div
                     key={c.id}
-                    onClick={() => setActiveChat(c.auction.id)}
+                    onClick={() => setActiveChat(c.isSupport ? c.id : c.auction.id)}
                     className={`flex items-center gap-3.5 p-3 rounded-2xl cursor-pointer transition-all border-2 ${
                       isActive
                         ? 'bg-white shadow-md border-[#FEBA4F]'
@@ -347,7 +348,11 @@ export const MessagesView: React.FC<{
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center justify-between gap-1 mb-1">
                         <h4 className="font-black text-xs text-[#0A1128] truncate">{name}</h4>
-                        {convPaid ? (
+                        {c.isSupport ? (
+                          <span className="flex-shrink-0 bg-[#0A1128] text-[#FEBA4F] text-[9px] font-black uppercase px-2 py-0.5 rounded-full">
+                            Podpora
+                          </span>
+                        ) : convPaid ? (
                           <span className="flex-shrink-0 bg-green-50 text-green-700 text-[9px] font-black uppercase px-2 py-0.5 rounded-full flex items-center gap-1 border border-green-200">
                             <CheckCircle2 size={10} /> Plačano
                           </span>
@@ -364,7 +369,7 @@ export const MessagesView: React.FC<{
 
                       <div className="flex items-center justify-between mt-1">
                         <span className="text-[10px] font-bold text-slate-400 flex items-center gap-1">
-                          <MapPin size={10} /> Osebni prevzem
+                          {c.isSupport ? <>{title}</> : <><MapPin size={10} /> Osebni prevzem</>}
                         </span>
                         {count > 0 && (
                           <span className="bg-red-600 text-white text-[10px] font-black px-1.5 py-0.5 rounded-full animate-pulse shadow-sm">
@@ -414,7 +419,11 @@ export const MessagesView: React.FC<{
                           ? `${currentChatConv.user.first_name || currentChatConv.user.firstName} ${currentChatConv.user.last_name || currentChatConv.user.lastName || ''}`.trim()
                           : currentChatConv.user?.username || currentChatConv.user?.email || 'Uporabnik'}
                       </h3>
-                      {isSeller ? (
+                      {isSupportChat ? (
+                        <span className="text-[10px] bg-[#0A1128] text-[#FEBA4F] px-2 py-0.5 rounded-lg uppercase tracking-wider font-extrabold flex-shrink-0">
+                          Podpora
+                        </span>
+                      ) : isSeller ? (
                         <span className="text-[10px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded-lg uppercase tracking-wider font-extrabold flex-shrink-0">
                           Kupec
                         </span>
@@ -437,7 +446,7 @@ export const MessagesView: React.FC<{
                 </div>
 
                 <div className="flex items-center gap-2 sm:gap-3 flex-wrap justify-end">
-                  {isBuyer && isAuctionPaid && (
+                  {isBuyer && isAuctionPaid && !isSupportChat && (
                     (currentChatConv.auction as any).review_submitted ? (
                       <button
                         onClick={() => onLeaveReview && onLeaveReview(currentChatConv.auction)}
@@ -513,12 +522,16 @@ export const MessagesView: React.FC<{
                   <div className="flex items-center gap-2.5 text-xs text-green-800 font-bold">
                     <ShieldCheck size={18} className="text-green-600 flex-shrink-0" />
                     <span>
-                      Plačilo je potrjeno. Dogovorita se za točen datum, uro in prevzemno lokacijo osebnega prevzema.
+                      {isSupportChat
+                        ? 'Pogovor z ekipo Dražbenik.si o vašem naročilu. Odgovorite tukaj in po potrebi priložite fotografije.'
+                        : 'Plačilo je potrjeno. Dogovorita se za točen datum, uro in prevzemno lokacijo osebnega prevzema.'}
                     </span>
                   </div>
-                  <span className="hidden md:inline text-[10px] uppercase font-black tracking-widest text-green-700 bg-green-100 px-3 py-1 rounded-full">
-                    Odklenjen klepet
-                  </span>
+                  {!isSupportChat && (
+                    <span className="hidden md:inline whitespace-nowrap text-[10px] uppercase font-black tracking-widest text-green-700 bg-green-100 px-3 py-1 rounded-full">
+                      Odklenjen klepet
+                    </span>
+                  )}
                 </div>
               )}
 
@@ -535,15 +548,17 @@ export const MessagesView: React.FC<{
                       <MapPin size={28} className="text-[#FEBA4F]" />
                     </div>
                     <h3 className="font-black text-lg text-[#0A1128] mb-1 uppercase tracking-tight">
-                      {isAuctionPaid ? 'Dražba je plačana!' : 'Čakanje na plačilo'}
+                      {isSupportChat ? 'Pogovor z ekipo Dražbenik.si' : isAuctionPaid ? 'Dražba je plačana!' : 'Čakanje na plačilo'}
                     </h3>
                     <p className="text-xs text-slate-400 font-bold max-w-sm">
-                      {isAuctionPaid
+                      {isSupportChat
+                        ? 'Tukaj odgovorite na vprašanja naše ekipe in po potrebi priložite fotografije dokazov.'
+                        : isAuctionPaid
                         ? 'Tukaj se dogovorita za podrobnosti, točen naslov in termin osebnega prevzema predmeta.'
                         : 'Pogovor se bo samodejno aktiviral takoj po prejemu plačila.'}
                     </p>
 
-                    {isAuctionPaid && (
+                    {isAuctionPaid && !isSupportChat && (
                       <div className="flex flex-wrap items-center justify-center gap-2 mt-6 max-w-md">
                         <button
                           onClick={() => sendQuickReply('Lep pozdrav! Kdaj vam ustreza osebni prevzem?')}
@@ -664,7 +679,7 @@ export const MessagesView: React.FC<{
                         ))}
                       </div>
                     )}
-                    <div className="flex items-end gap-2 sm:gap-3 bg-slate-50 p-2 sm:p-2.5 rounded-2xl border border-slate-200 focus-within:border-[#FEBA4F] focus-within:bg-white transition-all shadow-sm">
+                    <div className="flex items-end gap-2 bg-slate-50 p-2 rounded-2xl border border-slate-200 focus-within:border-[#FEBA4F] focus-within:bg-white focus-within:ring-4 focus-within:ring-[#FEBA4F]/15 transition-all">
                       <input
                         type="file" multiple accept="image/*" ref={fileInputRef}
                         className="hidden"
@@ -675,7 +690,8 @@ export const MessagesView: React.FC<{
                         type="button"
                         onClick={() => fileInputRef.current?.click()}
                         disabled={isSending}
-                        className="flex-shrink-0 w-10 h-10 rounded-xl hover:bg-slate-200 flex items-center justify-center cursor-pointer transition-colors text-slate-400 hover:text-[#0A1128] disabled:opacity-50"
+                        className="flex-shrink-0 w-11 h-11 rounded-xl hover:bg-slate-200 flex items-center justify-center cursor-pointer transition-colors text-slate-500 hover:text-[#0A1128] disabled:opacity-50"
+                        aria-label="Dodaj sliko"
                         title="Dodaj sliko"
                       >
                         {isSending ? <Loader2 size={18} className="animate-spin" /> : <ImageIcon size={18} />}
@@ -691,21 +707,23 @@ export const MessagesView: React.FC<{
                             handleSend();
                           }
                         }}
-                        placeholder="Napišite sporočilo za dogovor o prevzemu... (Enter za pošiljanje)"
-                        className="flex-1 max-h-32 min-h-[40px] bg-transparent outline-none resize-none py-2 text-xs sm:text-sm font-semibold text-[#0A1128] placeholder-slate-400 scrollbar-hide"
+                        placeholder={isSupportChat ? "Napišite odgovor ekipi Dražbenik.si…" : "Napišite sporočilo za dogovor o prevzemu…"}
+                        className="flex-1 max-h-32 min-h-[44px] bg-transparent outline-none resize-none py-3 px-1 text-sm font-semibold leading-5 text-[#0A1128] placeholder-slate-400 scrollbar-hide"
                         rows={1}
                       />
 
-                      <LoadingButton
+                      {/* Deutscher Kommentar: Senden-Knopf mit fester Groesse, damit er zur Eingabezeile passt */}
+                      <button
+                        type="button"
                         onClick={handleSend}
-                        loading={isSending}
-                        loadingText="Pošiljam..."
-                        disabled={(!newMessage.trim() && pendingImages.length === 0)}
-                        className="flex-shrink-0 min-w-[48px] md:min-w-[100px] rounded-xl bg-[#0A1128] text-white flex items-center justify-center gap-2 hover:bg-[#FEBA4F] hover:text-[#0A1128] transition-all disabled:opacity-40 disabled:cursor-not-allowed focus:outline-none shadow-sm"
+                        disabled={isSending || (!newMessage.trim() && pendingImages.length === 0)}
+                        className="flex-shrink-0 h-11 w-11 sm:w-auto sm:px-5 rounded-xl bg-[#FEBA4F] text-[#0A1128] font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 hover:bg-[#0A1128] hover:text-white transition-colors disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-4 focus-visible:ring-[#FEBA4F]/40"
                         title="Pošlji sporočilo"
+                        aria-label="Pošlji sporočilo"
                       >
-                        <SendHorizontal size={18} />
-                      </LoadingButton>
+                        {isSending ? <Loader2 size={18} className="animate-spin" /> : <SendHorizontal size={18} />}
+                        <span className="hidden sm:inline">Pošlji</span>
+                      </button>
                     </div>
                   </div>
                 )}
@@ -723,7 +741,7 @@ export const MessagesView: React.FC<{
               </p>
               {conversations.length > 0 && (
                 <button
-                  onClick={() => setActiveChat(conversations[0].auction.id)}
+                  onClick={() => setActiveChat(conversations[0].isSupport ? conversations[0].id : conversations[0].auction.id)}
                   className="bg-[#0A1128] text-white px-6 py-3 rounded-2xl text-xs font-black uppercase tracking-widest hover:bg-[#FEBA4F] hover:text-[#0A1128] transition-all shadow-md"
                 >
                   Odpri prvi pogovor

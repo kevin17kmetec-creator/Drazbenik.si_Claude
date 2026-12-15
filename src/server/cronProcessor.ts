@@ -1,7 +1,7 @@
 import { adminDb, isDocSnapshotExists, getDocSnapshotData, FieldValue } from '../lib/firebase-admin';
 import { cancelAuctionBankTransfer } from './bankTransferCancel';
 import { syncPublicProfile } from './publicProfile';
-import { createNotification, isUserOnline } from './notifications';
+import { createNotification } from './notifications';
 import { markIdentityBlocked } from './identityLock';
 import { notifyAmlLimitIfExceeded } from './amlExposure';
 import Stripe from 'stripe';
@@ -41,6 +41,81 @@ export interface FinalizeAuctionResult {
   auctionId?: string;
 }
 
+
+// Deutscher Kommentar: Ein Strike pro Paket und Kaeufer - mehrere unbezahlte Artikel desselben Pakets zaehlen nur einmal
+export async function applyUnpaidStrikeOncePerPackage(auctionId: string, winnerId: string, packageId?: string | null): Promise<void> {
+  if (!winnerId) return;
+  const userRef = adminDb.collection('users').doc(winnerId);
+  const auctionRef = adminDb.collection('auctions').doc(auctionId);
+  const pkgKey = packageId ? adminDb.collection('package_strikes').doc(`${packageId}_${winnerId}`.slice(0, 300)) : null;
+  let reachedThree = false;
+  await adminDb.runTransaction(async (transaction) => {
+    const auctionSnap = await transaction.get(auctionRef);
+    if (!auctionSnap.exists) return;
+    if ((auctionSnap.data() || {}).unpaid_strike_applied === true) return;
+    const pkgSnap = pkgKey ? await transaction.get(pkgKey) : null;
+    const userSnap = await transaction.get(userRef);
+    const alreadyForPackage = Boolean(pkgSnap && pkgSnap.exists);
+    if (!alreadyForPackage) {
+      const userData = userSnap.exists ? (userSnap.data() || {}) : {};
+      const currentStrikes = Number(userData.unpaidStrikes ?? userData.unpaid_penalties ?? userData.unpaidPenalties ?? 0);
+      const userUpdates: any = {
+        unpaidStrikes: FieldValue.increment(1),
+        unpaid_penalties: FieldValue.increment(1)
+      };
+      if (currentStrikes + 1 >= 3) {
+        userUpdates.isBlocked = true;
+        reachedThree = true;
+      }
+      transaction.update(userRef, userUpdates);
+      if (pkgKey) transaction.set(pkgKey, { package_id: packageId, buyer_id: winnerId, auction_id: auctionId, created_at: new Date().toISOString() });
+    }
+    transaction.update(auctionRef, { unpaid_strike_applied: true });
+  });
+  if (reachedThree) {
+    try { await markIdentityBlocked(winnerId); } catch (blockErr) { console.error('Fehler beim Blockieren der Identität:', blockErr); }
+  }
+  await syncPublicProfile(winnerId);
+}
+
+// Deutscher Kommentar: Zahlungsfrist einer Sammelzahlung abgelaufen - ein Strike, Artikel gehen einzeln zurueck an den Verkaeufer
+async function expireBundlePayment(bundleId: string, data: any, nowIso: string): Promise<void> {
+  const winnerId = data.winner_id || data.winnerId;
+  const itemIds: string[] = Array.isArray(data.bundle_item_ids) ? data.bundle_item_ids : [];
+  try {
+    await applyUnpaidStrikeOncePerPackage(bundleId, winnerId, data.bundle_package_id || null);
+  } catch (strikeErr: any) {
+    console.error('[CRON] Bundle strike failed:', strikeErr?.message);
+  }
+  for (const itemId of itemIds) {
+    try {
+      await adminDb.collection('auctions').doc(itemId).update({
+        post_auction_status: 'failed_1st',
+        merged_into: FieldValue.delete(),
+        unpaid_strike_applied: true,
+        seller_decision_requested_at: nowIso,
+        seller_decision_notified: true,
+      });
+    } catch (e: any) {
+      console.error('[CRON] Bundle item reset failed:', itemId, e?.message);
+    }
+  }
+  await adminDb.collection('auctions').doc(bundleId).update({ post_auction_status: 'bundle_expired', seller_decision_requested_at: nowIso });
+  const sellerId = data.seller_id || data.sellerId;
+  if (sellerId) {
+    await createNotification({
+      userId: sellerId,
+      type: 'seller_decision',
+      auctionId: itemIds[0] || bundleId,
+      auctionTitle: data.title?.SLO || 'Paket',
+      imageUrl: Array.isArray(data.images) ? (data.images[0]?.url || data.images[0]) : undefined,
+      price: Number(data.current_price || 0),
+      message: 'Zmagovalec paketa ni plačal. Predmete paketa lahko ponudite 2. ponudnikom ali jih objavite ponovno.',
+      target: 'unsold'
+    }).catch(() => null);
+  }
+}
+
 /**
  * Idempotent and race-safe auction finalization function.
  */
@@ -51,6 +126,22 @@ export async function finalizeAuction(auctionId: string): Promise<FinalizeAuctio
   const nowIso = now.toISOString();
 
   let finalizedData: any = null;
+
+  // Deutscher Kommentar: Ende des letzten Artikels im Paket vorab ermitteln (ausserhalb der Transaktion)
+  let packageLastEndMs = 0;
+  try {
+    const pre = await auctionRef.get();
+    const pkgId = pre.exists ? (pre.data() || {}).package_id : null;
+    if (pkgId) {
+      const sib = await adminDb.collection('auctions').where('package_id', '==', pkgId).get();
+      sib.docs.forEach((d: any) => {
+        const e = new Date((d.data() || {}).end_time || (d.data() || {}).endTime || 0).getTime();
+        if (Number.isFinite(e) && e > packageLastEndMs) packageLastEndMs = e;
+      });
+    }
+  } catch (preErr: any) {
+    console.warn('[finalizeAuction] package end lookup failed:', preErr?.message);
+  }
 
   try {
     await adminDb.runTransaction(async (transaction) => {
@@ -84,7 +175,8 @@ export async function finalizeAuction(auctionId: string): Promise<FinalizeAuctio
 
       if (hasBids) {
         const winnerId = data.winner_id || data.winnerId;
-        const paymentDeadline = new Date(now.getTime() + 48 * 60 * 60 * 1000).toISOString();
+        // Deutscher Kommentar: Paket-Artikel teilen eine Zahlungsfrist - 48 Stunden ab Ende des letzten Artikels des Pakets
+        const paymentDeadline = new Date(Math.max(now.getTime(), packageLastEndMs) + 48 * 60 * 60 * 1000).toISOString();
 
         transaction.update(auctionRef, {
           status: 'completed',
@@ -121,6 +213,8 @@ export async function finalizeAuction(auctionId: string): Promise<FinalizeAuctio
           post_auction_status: 'unsold',
           status: 'completed',
           auctionId,
+          title,
+          imageUrl,
           sellerId,
         };
       }
@@ -134,7 +228,7 @@ export async function finalizeAuction(auctionId: string): Promise<FinalizeAuctio
     if (finalizedData.winnerId) {
       try {
         // Gewinner-Benachrichtigung im System erstellen
-        await createNotification({
+        await createNotification({ emailed: true,
           userId: finalizedData.winnerId,
           type: 'won',
           auctionId,
@@ -144,8 +238,8 @@ export async function finalizeAuction(auctionId: string): Promise<FinalizeAuctio
         });
 
         // E-Mail an Gewinner nur senden, wenn dieser nicht online ist
-        const winnerOnline = await isUserOnline(finalizedData.winnerId);
-        if (!winnerOnline) {
+        // Deutscher Kommentar: E-Mail immer senden, unabhaengig von der Aktivitaet des Gewinners
+        {
           const winnerSnap = await adminDb.collection('users').doc(finalizedData.winnerId).get();
           if (isDocSnapshotExists(winnerSnap)) {
             const winnerData = getDocSnapshotData(winnerSnap) || {};
@@ -217,6 +311,37 @@ export async function finalizeAuction(auctionId: string): Promise<FinalizeAuctio
     }
   }
 
+  // Deutscher Kommentar: Verkaeufer auf der Seite informieren (nur In-App, keine E-Mail) - ohne Gebot beendet bzw. mit Gewinner beendet
+  if (finalizedData && finalizedData.finalized && finalizedData.sellerId) {
+    try {
+      if (finalizedData.winnerId) {
+        await createNotification({
+          userId: finalizedData.sellerId,
+          type: 'auction_sold',
+          auctionId,
+          auctionTitle: finalizedData.title,
+          imageUrl: finalizedData.imageUrl,
+          price: finalizedData.finalPrice,
+          message: `Vaša dražba je zaključena s ponudbo €${Number(finalizedData.finalPrice || 0).toFixed(2).replace('.', ',')}. Kupec ima 48 ur časa za plačilo.`,
+          target: 'sold'
+        });
+      } else {
+        await createNotification({
+          userId: finalizedData.sellerId,
+          type: 'auction_unsold',
+          auctionId,
+          auctionTitle: finalizedData.title || '',
+          imageUrl: finalizedData.imageUrl,
+          price: 0,
+          message: 'Vaša dražba se je zaključila brez ponudb. Med neprodanimi dražbami jo lahko ponovno objavite.',
+          target: 'unsold'
+        });
+      }
+    } catch (sellerNotifErr: any) {
+      console.error(`[finalizeAuction] Error notifying seller ${finalizedData.sellerId}:`, sellerNotifErr.message);
+    }
+  }
+
   return finalizedData || { finalized: false };
 }
 
@@ -255,6 +380,34 @@ export async function processAuctionCrons(): Promise<CronRunResult> {
   };
 
   try {
+    // Deutscher Kommentar: Bezahlte Sammelzahlungen - Teilartikel als bezahlt nachziehen (falls die Zahlung von einer anderen Instanz verbucht wurde)
+    try {
+      const paidBundles = await adminDb.collection('auctions')
+        .where('bundle_items_synced', '==', false)
+        .where('payment_status', '==', 'paid')
+        .limit(50)
+        .get();
+      for (const bDoc of paidBundles.docs) {
+        const bd: any = bDoc.data() || {};
+        const ids: string[] = Array.isArray(bd.bundle_item_ids) ? bd.bundle_item_ids : [];
+        const wb = adminDb.batch();
+        for (const itemId of ids) {
+          wb.update(adminDb.collection('auctions').doc(itemId), {
+            payment_status: 'paid',
+            post_auction_status: 'paid',
+            paid_at: bd.paid_at || nowIso,
+            paid_via_bundle: bDoc.id,
+            ...(bd.delivery_method ? { delivery_method: bd.delivery_method, selected_delivery: bd.delivery_method } : {}),
+          });
+        }
+        wb.update(bDoc.ref, { bundle_items_synced: true, ...(bd.shipping_request?.status === 'open' ? { 'shipping_request.status': 'closed_paid', 'shipping_request.closed_at': nowIso } : {}) });
+        await wb.commit();
+        details.push(`Bundle ${bDoc.id}: ${ids.length} items marked paid`);
+      }
+    } catch (bundleSyncErr: any) {
+      console.warn('[CRON] Bundle sync failed:', bundleSyncErr?.message);
+    }
+
     // -------------------------------------------------------------
     // 1. NOTIFICATIONS: 30 MINUTES BEFORE ENDING (Bounded Query)
     // -------------------------------------------------------------
@@ -321,7 +474,7 @@ export async function processAuctionCrons(): Promise<CronRunResult> {
         for (const userId of userIdsToNotify) {
           try {
             // Benachrichtigung im System erstellen
-            await createNotification({
+            await createNotification({ emailed: true,
               userId,
               type: 'ending_soon',
               auctionId,
@@ -330,9 +483,8 @@ export async function processAuctionCrons(): Promise<CronRunResult> {
               price: currentPrice
             });
 
-            // E-Mail nur senden, wenn der Benutzer NICHT online ist
-            const online = await isUserOnline(userId);
-            if (!online) {
+            // Deutscher Kommentar: E-Mail immer senden, unabhaengig von der Aktivitaet des Nutzers
+            {
               const userSnap = await adminDb.collection('users').doc(userId).get();
               if (isDocSnapshotExists(userSnap)) {
                 const udata = getDocSnapshotData(userSnap) || {};
@@ -415,6 +567,8 @@ export async function processAuctionCrons(): Promise<CronRunResult> {
     for (const auctionDoc of awaitingPaymentSnap.docs) {
       const data = auctionDoc.data();
       if (data.payment_status === 'paid' || data.payment_reminder_sent) continue;
+      // Deutscher Kommentar: Artikel in einer Sammelzahlung werden ueber das Sammel-Dokument erinnert
+      if (data.merged_into) continue;
 
       const deadlineStr = data.payment_deadline;
       if (!deadlineStr) continue;
@@ -521,6 +675,8 @@ export async function processAuctionCrons(): Promise<CronRunResult> {
     for (const auctionDoc of expiredPaymentSnap.docs) {
       const data = auctionDoc.data();
       if (data.payment_status === 'paid') continue;
+      // Deutscher Kommentar: Artikel einer Sammelzahlung steuert das Sammel-Dokument
+      if (data.merged_into) continue;
       
       const deadline = data.payment_deadline ? new Date(data.payment_deadline).getTime() : 0;
       if (deadline > now.getTime()) continue;
@@ -533,51 +689,20 @@ export async function processAuctionCrons(): Promise<CronRunResult> {
         }
       }
 
+      if (deadline <= now.getTime() && data.is_bundle === true) {
+        await expireBundlePayment(auctionDoc.id, data, now.toISOString());
+        details.push(`Bundle ${auctionDoc.id} payment expired; items returned to seller`);
+        result.actions.expired1stProcessed++;
+        continue;
+      }
+
       if (deadline <= now.getTime()) {
         const auctionId = auctionDoc.id;
         const winnerId = data.winner_id || data.winnerId;
 
         if (winnerId) {
           try {
-            const userRef = adminDb.collection('users').doc(winnerId);
-            const auctionRef = adminDb.collection('auctions').doc(auctionId);
-
-            let strikesReachedThree = false;
-            await adminDb.runTransaction(async (transaction) => {
-              const auctionSnap = await transaction.get(auctionRef);
-              if (!auctionSnap.exists) return;
-              const auctionData = auctionSnap.data() || {};
-              if (auctionData.unpaid_strike_applied === true) {
-                return;
-              }
-
-              const userSnap = await transaction.get(userRef);
-              const userData = userSnap.exists ? (userSnap.data() || {}) : {};
-              const currentStrikes = Number(userData.unpaidStrikes ?? userData.unpaid_penalties ?? userData.unpaidPenalties ?? 0);
-              const newStrikes = currentStrikes + 1;
-
-              const userUpdates: any = {
-                unpaidStrikes: FieldValue.increment(1),
-                unpaid_penalties: FieldValue.increment(1)
-              };
-              if (newStrikes >= 3) {
-                userUpdates.isBlocked = true;
-                strikesReachedThree = true;
-              }
-
-              transaction.update(userRef, userUpdates);
-              transaction.update(auctionRef, { unpaid_strike_applied: true });
-            });
-
-            if (strikesReachedThree) {
-              try {
-                await markIdentityBlocked(winnerId);
-              } catch (blockErr) {
-                console.error("Fehler beim Blockieren der Identität im Cron-Prozessor:", blockErr);
-              }
-            }
-
-            await syncPublicProfile(winnerId);
+            await applyUnpaidStrikeOncePerPackage(auctionId, winnerId, data.package_id || null);
           } catch (strikeErr: any) {}
         }
 
@@ -593,7 +718,7 @@ export async function processAuctionCrons(): Promise<CronRunResult> {
           try {
             const brief = briefOf(data);
             const price = Number(data.current_price || data.currentBid || 0);
-            await createNotification({
+            await createNotification({ emailed: true,
               userId: sellerId,
               type: 'seller_decision',
               auctionId,
@@ -678,7 +803,7 @@ export async function processAuctionCrons(): Promise<CronRunResult> {
           });
 
           if (sellerId) {
-            await createNotification({
+            await createNotification({ emailed: true,
               userId: sellerId, type: 'second_chance_failed', auctionId,
               auctionTitle: brief.title, imageUrl: brief.image, price,
               message: status === 'offered_2nd'
@@ -695,7 +820,7 @@ export async function processAuctionCrons(): Promise<CronRunResult> {
             }
           }
           if (secondId) {
-            await createNotification({
+            await createNotification({ emailed: true,
               userId: secondId, type: 'second_chance_failed', auctionId,
               auctionTitle: brief.title, imageUrl: brief.image, price,
               message: struck ? 'Rok za plačilo je potekel. Prejeli ste opomin.' : 'Rok za odziv na ponudbo je potekel.',

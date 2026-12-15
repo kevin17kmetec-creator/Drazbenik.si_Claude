@@ -5,6 +5,9 @@ import React, {
   useCallback,
   useRef,
 } from "react";
+import { DisputeStatusBanner } from "./components/orders/DisputeStatusBanner";
+import { refreshDisputeStates, useDisputeState, useDisputeStatesMap } from "./lib/disputeStates";
+import { isUnsoldEnded } from "./lib/sellerAuctionState";
 import { DialogHost } from './components/ui/DialogHost';
 import { setDomLanguage } from "./lib/domTranslator";
 import { translateText } from "./lib/translateUi";
@@ -17,6 +20,7 @@ import { CreateAuctionForm } from "@/src/components/auction/CreateAuctionForm";
 import { CreatePackageForm } from "@/src/components/auction/CreatePackageForm";
 import { PackageCard } from "@/src/components/auction/PackageCard";
 import { PackageView } from "@/src/components/auction/PackageView";
+import { BundleItemsList, PackageWinGroup, ShippingRequestBox } from "@/src/components/orders/BundlePanel";
 import { AuthView } from "@/src/components/auth/AuthView";
 import { LegalModal } from "@/src/components/modals/LegalModal";
 import { LoadingButton, Spinner } from "@/src/components/ui/Common";
@@ -24,6 +28,7 @@ import { VerificationBanner } from "@/src/components/layout/VerificationBanner";
 import { StaticTimer } from "@/src/components/ui/StaticTimer";
 import { AuctionCard } from "@/src/components/auction/AuctionCard";
 import { HeroCarousel } from "@/src/components/auction/HeroCarousel";
+import { HowItWorksView } from "@/src/components/pages/HowItWorksView";
 import { Header } from "@/src/components/layout/Header";
 import { TermsConsentBar } from "@/src/components/layout/TermsConsentBar";
 import { Footer } from "@/src/components/layout/Footer";
@@ -149,7 +154,7 @@ import { ChatProvider } from "./context/ChatContext";
 import { CATEGORY_URL_MAP } from "./lib/urlMaps";
 import { collection, onSnapshot, setDoc, doc, getDocs, getDoc, updateDoc, addDoc, deleteDoc, query, where, orderBy, limit } from "firebase/firestore";
 import { db, auth, storage, safeSignOut, cleanupAllListeners, registerSnapshotListener, isRegisteringAuth } from "./lib/firebase";
-import { onAuthStateChanged, updatePassword } from "firebase/auth";
+import { onAuthStateChanged, updatePassword, signOut } from "firebase/auth";
 import { logoutStripeConnect } from "./lib/stripeConnect";
 
 
@@ -411,6 +416,7 @@ const WonAuctionItem: React.FC<{
   setTimelineModalAuctionId: (id: string | null) => void;
   user: any;
   setDeliveryMethodModal?: (data: any) => void;
+  onOpenBundleItem?: (id: string) => void;
 }> = ({
   wonItem,
   language,
@@ -430,9 +436,13 @@ const WonAuctionItem: React.FC<{
   openReviewModal,
   setTimelineModalAuctionId,
   user,
-  setDeliveryMethodModal
+  setDeliveryMethodModal,
+  onOpenBundleItem
 }) => {
-  const isPaid = wonItem.payment_status === "paid";
+  // Deutscher Kommentar: Nach einer Rueckerstattung (Reklamation zugunsten des Kaeufers) ist nichts mehr zu zahlen
+  const wonDispute = useDisputeState(wonItem.id);
+  const isRefunded = (wonItem as any).payment_status === "refunded" || (wonItem as any).post_auction_status === "refunded" || wonDispute?.state === "resolved_refund";
+  const isPaid = wonItem.payment_status === "paid" && !isRefunded;
   const [pickupPin, setPickupPin] = useState<string | null>(null);
   const [pinLoading, setPinLoading] = useState(false);
   const [openingInstructions, setOpeningInstructions] = useState(false);
@@ -473,6 +483,7 @@ const WonAuctionItem: React.FC<{
       });
       const data = await res.json();
       if (res.ok && data?.url) {
+        if (data.resume) toast.info("Potrdite nakazilo na strani plačilnega partnerja. Po potrditvi prejmete IBAN in referenco za nakazilo.");
         const instrPopup = openCenteredPopup(data.url, '_blank', 560, 820);
         watchBankTransferPopup(instrPopup, wonItem.id, () => { fetchAuctions(); });
       } else {
@@ -491,7 +502,8 @@ const WonAuctionItem: React.FC<{
   });
 
   const rawItemPrice = Number(wonItem.currentBid || wonItem.current_price || wonItem.starting_price || 0);
-  const totalAmountToPay = preview?.totalCents ? preview.totalCents / 100 : 0;
+  // Deutscher Kommentar: inkl. Versandkosten, falls Versand gewaehlt wurde
+  const totalAmountToPay = preview?.totalCents ? (preview.grandTotalCents ?? preview.totalCents) / 100 : 0;
 
   // Deutscher Kommentar: Rolle des Nutzers - 2. Bieter mit aktivem Verkaeuferangebot hat eine eigene Frist
   const myId = (userData as any)?.id || user?.uid;
@@ -605,6 +617,23 @@ const WonAuctionItem: React.FC<{
             language as keyof typeof wonItem.title
           ] || wonItem.title.SLO}
         </h3>
+        <DisputeStatusBanner
+          auctionId={wonItem.id}
+          role="buyer"
+          className="mb-3"
+          onOpenTimeline={(aid) => setTimelineModalAuctionId(aid)}
+          onOpenSupportChat={(aid) => navigateTo("messages", { activeConversationId: `support_${aid}_${userData?.id}` })}
+        />
+
+        {(wonItem as any).is_bundle && Array.isArray((wonItem as any).bundle_items) && (
+          <>
+            <BundleItemsList items={(wonItem as any).bundle_items} onOpenItem={onOpenBundleItem} />
+            {(wonItem as any).bundle_mixed_pickup && (
+              <p className="mt-2 text-[11px] font-bold text-slate-500">Ker je vsaj en predmet paketa samo za osebni prevzem, se celoten paket prevzame osebno (brez poštnine), z eno prevzemno kodo.</p>
+            )}
+            <ShippingRequestBox bundle={wonItem as any} role="buyer" />
+          </>
+        )}
         
         {isPaid ? (
           <div className="flex flex-wrap items-center justify-center md:justify-start gap-2 md:gap-4 text-sm font-bold text-slate-400 mt-2">
@@ -612,6 +641,15 @@ const WonAuctionItem: React.FC<{
               <Gavel size={16} /> Plačani znesek:{" "}
               <span className="text-[#0A1128] font-black">
                 €{(Number(wonItem.amount_total || wonItem.currentBid || 0)).toLocaleString("sl-SI", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              </span>
+            </span>
+          </div>
+        ) : isRefunded ? (
+          <div className="flex flex-wrap items-center justify-center md:justify-start gap-2 md:gap-4 text-sm font-bold text-slate-400 mt-2">
+            <span className="flex items-center gap-1.5 bg-slate-100 px-3 py-1.5 rounded-xl border border-slate-200">
+              <Gavel size={16} /> Cena predmeta:{" "}
+              <span className="text-[#0A1128] font-black">
+                €{rawItemPrice.toLocaleString("sl-SI", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </span>
             </span>
           </div>
@@ -653,20 +691,20 @@ const WonAuctionItem: React.FC<{
           </div>
         )}
 
-        {!isPaid && (
+        {!isPaid && !isRefunded && (
           <div className="mt-2 flex items-center justify-center md:justify-start">
-            <PaymentTimer endTime={wonItem.endTime} deadlineAt={isSecondOffer ? secondDeadline : ((wonItem as any).post_auction_status === 'awaiting_payment_2nd' ? (wonItem as any).payment_deadline : undefined)} />
+            <PaymentTimer endTime={wonItem.endTime} deadlineAt={isSecondOffer ? secondDeadline : (((wonItem as any).post_auction_status === 'awaiting_payment_2nd' || (wonItem as any).is_bundle || (wonItem as any).package_id) ? (wonItem as any).payment_deadline : undefined)} />
           </div>
         )}
 
-        {isSecondOffer && !isOverdue && (
+        {isSecondOffer && !isOverdue && !isRefunded && (
           <div className="mt-3 p-3.5 bg-amber-50 border border-amber-200 rounded-2xl text-xs font-bold text-amber-900 leading-relaxed">
             Prodajalec vam ponuja ta predmet po vaši ponudbi <strong>€{rawItemPrice.toLocaleString("sl-SI", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>. Ponudbo morate sprejeti v roku 24 ur (glejte odštevanje). Ko jo sprejmete, imate za plačilo še 24 ur. Če ponudbe ne želite, jo zavrnite ali ne storite ničesar – opomin ne bo izdan; opomin prejmete le, če ponudbo sprejmete in ne plačate.
           </div>
         )}
 
         {/* Overdue alert notice for winner */}
-        {isOverdue && (
+        {isOverdue && !isRefunded && (
           <div className="mt-3 p-3.5 bg-red-100/70 border border-red-200 rounded-2xl text-xs font-bold text-red-700 flex items-start sm:items-center gap-2.5">
             <AlertTriangle size={18} className="text-red-600 shrink-0 mt-0.5 sm:mt-0" />
             <span>
@@ -760,6 +798,15 @@ const WonAuctionItem: React.FC<{
               layout="card"
             />
           </div>
+        ) : isRefunded ? (
+          <div className="flex flex-col items-center md:items-end gap-2 w-full lg:w-auto lg:min-w-[220px]">
+            <div className="bg-emerald-50 text-emerald-700 px-6 py-3 rounded-2xl font-black uppercase tracking-widest text-xs flex items-center justify-center gap-2 border-2 border-emerald-100 w-full">
+              <CheckCircle2 size={16} /> Denar vrnjen
+            </div>
+            <p className="text-[11px] text-slate-400 font-bold text-center md:text-right leading-snug max-w-[240px]">
+              Spor je zaključen. Plačilo ni več potrebno; vračilo je na računu običajno v 5–10 delovnih dneh.
+            </p>
+          </div>
         ) : isOverdue ? (
           <div className="flex flex-col gap-2 w-full lg:w-auto lg:min-w-[220px]">
             <button
@@ -789,7 +836,7 @@ const WonAuctionItem: React.FC<{
                       <ShieldCheck size={14} /> Plačilo v obdelavi
                     </p>
                     <p className="text-slate-500 text-xs font-bold leading-normal mb-3">
-                      Plačilo z bančnim nakazilom (SEPA) je v obdelavi. Počakajte na potrditev s strani našega plačilnega partnerja.
+                      Izbrali ste plačilo z bančnim nakazilom (SEPA). Odprite navodila, potrdite nakazilo in nakažite znesek z navedeno referenco. Za nakazilo imate 3 delovne dni. Ko banka nakazilo izvede, običajno traja 1 do 3 delovne dni, da denar prispe in da platforma plačilo samodejno potrdi.
                     </p>
                     <button
                       onClick={handleOpenBankTransferInstructions}
@@ -808,18 +855,26 @@ const WonAuctionItem: React.FC<{
                         </>
                       )}
                     </button>
-                    <LoadingButton
-                      onClick={() => setShowCancelConfirm(true)}
-                      disabled={cancellingBt}
-                      loading={cancellingBt}
-                      loadingText="Prekinjam..."
-                      className="w-full text-xs bg-slate-800 hover:bg-slate-700 text-white font-black uppercase tracking-wider py-3 px-4 rounded-xl border border-slate-700 transition-all disabled:opacity-50 cursor-pointer mt-2"
-                    >
-                      Raje plačam s kartico
-                    </LoadingButton>
-                    <p className="text-[11px] text-slate-400 font-bold leading-snug mt-2.5 text-center">
-                      Če nakazila še niste poslali, ga lahko kadarkoli zamenjate s plačilom s kartico.
-                    </p>
+                    {totalAmountToPay > 500 ? (
+                      <p className="text-[11px] text-slate-400 font-bold leading-snug mt-2.5 text-center">
+                        Pri zneskih nad 500 € je plačilo mogoče samo z bančnim nakazilom.
+                      </p>
+                    ) : (
+                      <>
+                        <LoadingButton
+                          onClick={() => setShowCancelConfirm(true)}
+                          disabled={cancellingBt}
+                          loading={cancellingBt}
+                          loadingText="Prekinjam..."
+                          className="w-full text-xs bg-slate-800 hover:bg-slate-700 text-white font-black uppercase tracking-wider py-3 px-4 rounded-xl border border-slate-700 transition-all disabled:opacity-50 cursor-pointer mt-2"
+                        >
+                          Raje plačam s kartico
+                        </LoadingButton>
+                        <p className="text-[11px] text-slate-400 font-bold leading-snug mt-2.5 text-center">
+                          Če nakazila še niste poslali, ga lahko kadarkoli zamenjate s plačilom s kartico.
+                        </p>
+                      </>
+                    )}
                   </div>
                 ) : (
                   <LoadingButton
@@ -960,16 +1015,6 @@ const WonAuctionItem: React.FC<{
   );
 };
 
-// Deutscher Kommentar: Texte, die im Katalog komplett in Versalien stehen, werden als normaler Satz gezeigt (neues Erscheinungsbild ohne Versalien)
-const KEEP_UPPER = /\b(pdf|ddv|qr|sms|iban|sepa|eu|id|pin|vat|mwst|ust|ssl|url|faq|gdpr|d\.o\.o\.|s\.p\.)(?![\p{L}])/giu;
-const sentenceCase = (v: string): string => {
-  if (typeof v !== 'string' || v.length < 5) return v;
-  const letters = v.replace(/[^\p{L}]/gu, '');
-  if (letters.length < 4 || v !== v.toUpperCase() || v === v.toLowerCase()) return v;
-  const lower = v.toLowerCase();
-  return (lower.charAt(0).toUpperCase() + lower.slice(1)).replace(KEEP_UPPER, (x) => x.toUpperCase());
-};
-
 const MainApp: React.FC = () => {
   const [language, setLanguage] = useState(() => {
     if (typeof window === "undefined") return "SLO";
@@ -991,7 +1036,7 @@ const MainApp: React.FC = () => {
   const t = useCallback(
     (key: string) => {
       const normalizedLang = (language === 'EN' || language === 'en') ? 'EN' : (language === 'DE' || language === 'de') ? 'DE' : 'SLO';
-      return sentenceCase(translations[normalizedLang]?.[key] || translations['SLO']?.[key] || translations['EN']?.[key] || '');
+      return translations[normalizedLang]?.[key] || translations['SLO']?.[key] || translations['EN']?.[key] || '';
     },
     [language],
   );
@@ -1084,6 +1129,9 @@ const MainApp: React.FC = () => {
     });
   }, [rawAuctions, extraAuctions, profilesMap, deliveryMethodsMap]);
   const [lastSeenWinnings, setLastSeenWinnings] = useState(() => Number(localStorage.getItem('last_seen_winnings') || "0"));
+  // Deutscher Kommentar: Zeitpunkt des letzten Besuchs der Seiten "Neprodane" und "Prodane" - steuert die Marken im Profilmenue
+  const [lastSeenUnsold, setLastSeenUnsold] = useState(() => Number(localStorage.getItem('last_seen_unsold') || "0"));
+  const [lastSeenSold, setLastSeenSold] = useState(() => Number(localStorage.getItem('last_seen_sold') || "0"));
   const [activeView, setActiveView] = useState<ViewState>(() => {
     if (typeof window === "undefined") return "grid";
     const isSessionActive = sessionStorage.getItem("session_tab_active");
@@ -1190,6 +1238,12 @@ const MainApp: React.FC = () => {
       checkPath.startsWith("/verifizierung")
     )
       return "verification";
+    // Deutscher Kommentar: Auch diese Ansichten ueberleben ein Neuladen der Seite
+    if (checkPath.startsWith("/zbirka") || checkPath.startsWith("/collection") || checkPath.startsWith("/sammlung")) return "package";
+    if (checkPath.startsWith("/arhiv") || checkPath.startsWith("/archive") || checkPath.startsWith("/archiv")) return "myArchive";
+    if (checkPath.startsWith("/izplacila") || checkPath.startsWith("/payouts") || checkPath.startsWith("/auszahlungen")) return "payoutSetup";
+    // Deutscher Kommentar: Erklaerseite "Kako deluje"
+    if (checkPath.startsWith("/kako-deluje") || checkPath.startsWith("/how-it-works") || checkPath.startsWith("/so-funktionierts")) return "howItWorks";
     return "grid";
   });
 
@@ -1325,7 +1379,17 @@ const MainApp: React.FC = () => {
   }, [activeView, watchedLoaded]);
   const [isPollingStopped, setIsPollingStopped] = useState(false);
   const [isHydrating, setIsHydrating] = useState(true);
-  const [createMode, setCreateMode] = useState<"choice" | "single" | "package">("choice");
+  // Deutscher Kommentar: Gewaehlter Modus beim Erstellen bleibt nach einem Neuladen erhalten (nur innerhalb desselben Tabs)
+  const [createMode, setCreateMode] = useState<"choice" | "single" | "package">(() => {
+    try {
+      const saved = sessionStorage.getItem("create_mode");
+      if (sessionStorage.getItem("session_tab_active") && (saved === "single" || saved === "package")) return saved;
+    } catch (e) {}
+    return "choice";
+  });
+  useEffect(() => {
+    try { sessionStorage.setItem("create_mode", createMode); } catch (e) {}
+  }, [createMode]);
   const [settingsTab, setSettingsTab] = useState<'profile' | 'personal' | 'stripe' | 'notifications' | 'invoices' | 'promotions' | 'promoadmin'>('profile');
   const [appMissingInvoiceDataModal, setAppMissingInvoiceDataModal] = useState<{
     isOpen: boolean;
@@ -1527,6 +1591,17 @@ const MainApp: React.FC = () => {
       localStorage.setItem('last_seen_winnings', now.toString());
       setLastSeenWinnings(now);
     }
+    // Deutscher Kommentar: Marke verschwindet erst, wenn der Nutzer die jeweilige Seite wirklich geoeffnet hat
+    if (activeView === 'myUnsold') {
+      const now = Date.now();
+      localStorage.setItem('last_seen_unsold', now.toString());
+      setLastSeenUnsold(now);
+    }
+    if (activeView === 'mySold') {
+      const now = Date.now();
+      localStorage.setItem('last_seen_sold', now.toString());
+      setLastSeenSold(now);
+    }
   }, [activeView]);
 
   useEffect(() => {
@@ -1551,7 +1626,11 @@ const MainApp: React.FC = () => {
       watchlist: { SLO: "/seznam-zelja", EN: "/watchlist", DE: "/beobachtungsliste" },
       lastChance: { SLO: "/zadnja-priloznost", EN: "/last-chance", DE: "/letzte-chance" },
       verification: { SLO: "/verifikacija", EN: "/verification", DE: "/verifizierung" },
-      adminAccounting: { SLO: "/admin/racunovodstvo", EN: "/admin/accounting", DE: "/admin/buchhaltung" }
+      adminAccounting: { SLO: "/admin/racunovodstvo", EN: "/admin/accounting", DE: "/admin/buchhaltung" },
+      package: { SLO: "/zbirka", EN: "/collection", DE: "/sammlung" },
+      myArchive: { SLO: "/arhiv", EN: "/archive", DE: "/archiv" },
+      payoutSetup: { SLO: "/izplacila", EN: "/payouts", DE: "/auszahlungen" },
+      howItWorks: { SLO: "/kako-deluje", EN: "/how-it-works", DE: "/so-funktionierts" }
     };
 
     if (localizedPaths[activeView]) {
@@ -1570,6 +1649,8 @@ const MainApp: React.FC = () => {
       params.set("id", selectedItem.id);
     } else if (activeView === "sellerProfile" && selectedSeller?.id) {
       params.set("id", selectedSeller.id);
+    } else if (activeView === "package" && selectedPackageId) {
+      params.set("id", selectedPackageId);
     } else if (activeView === "grid") {
       if (selectedCategories.length > 0) {
         const catKey = QUERY_PARAM_MAP.category[language as 'SLO' | 'EN' | 'DE'] || QUERY_PARAM_MAP.category.SLO;
@@ -1611,7 +1692,46 @@ const MainApp: React.FC = () => {
 
     // Always persist to local storage for the watchdog
     localStorage.setItem("last_active_route", newUrl);
-  }, [activeView, activeConversationId, selectedItem?.id, selectedSeller?.id, language, selectedCategories, selectedRegions, settingsTab]);
+  }, [activeView, activeConversationId, selectedItem?.id, selectedSeller?.id, selectedPackageId, language, selectedCategories, selectedRegions, settingsTab]);
+
+  // Deutscher Kommentar: Scrollposition beim Verlassen merken und nach einem Neuladen derselben Adresse wiederherstellen
+  useEffect(() => {
+    const save = () => {
+      try {
+        sessionStorage.setItem('reload_scroll', JSON.stringify({ url: window.location.pathname + window.location.search, y: window.scrollY, t: Date.now() }));
+      } catch (e) {}
+    };
+    window.addEventListener('pagehide', save);
+    window.addEventListener('beforeunload', save);
+    return () => { window.removeEventListener('pagehide', save); window.removeEventListener('beforeunload', save); };
+  }, []);
+  useEffect(() => {
+    if (isHydrating) return;
+    let saved: any = null;
+    try { saved = JSON.parse(sessionStorage.getItem('reload_scroll') || 'null'); sessionStorage.removeItem('reload_scroll'); } catch (e) {}
+    if (!saved || !saved.y || Date.now() - saved.t > 60000) return;
+    if (saved.url !== window.location.pathname + window.location.search) return;
+    // Deutscher Kommentar: Inhalte laden nach; mehrfach versuchen, bis die Seite hoch genug ist (maximal ca. 4 Sekunden)
+    let tries = 0;
+    const iv = setInterval(() => {
+      tries++;
+      const maxY = document.documentElement.scrollHeight - window.innerHeight;
+      if (maxY >= saved.y - 4 || tries >= 20) {
+        window.scrollTo({ top: Math.min(saved.y, Math.max(0, maxY)), behavior: 'instant' as ScrollBehavior });
+        clearInterval(iv);
+      }
+    }, 200);
+    const stop = () => clearInterval(iv);
+    window.addEventListener('wheel', stop, { once: true, passive: true });
+    window.addEventListener('touchstart', stop, { once: true, passive: true });
+    return () => { clearInterval(iv); window.removeEventListener('wheel', stop); window.removeEventListener('touchstart', stop); };
+  }, [isHydrating]);
+
+  // Deutscher Kommentar: Zieladresse des ersten Aufrufs (fuer Anmeldung mit Rueckkehr) und ein per Link angefordertes Status-Fenster
+  const initialDeepLinkRef = useRef<string | null>(
+    typeof window !== "undefined" ? window.location.pathname + window.location.search : null
+  );
+  const pendingTimelineRef = useRef<string | null>(null);
 
   // Initial Hydration from URL or LocalStorage
   useEffect(() => {
@@ -1631,7 +1751,16 @@ const MainApp: React.FC = () => {
       setTimeout(() => setIsHydrating(false), 50);
       return;
     }
-    if (!isSessionActive) {
+    // Deutscher Kommentar: Ein neuer Tab startet nur dann auf der Startseite, wenn die Adresse kein Ziel traegt.
+    // Links aus E-Mails und geteilte Links (Pfad oder ?drazba=/?tab=/?status=...) muessen ihr Ziel oeffnen.
+    const freshParams = new URLSearchParams(window.location.search);
+    const isRootPathFresh = /^\/((de|en|sl)\/?)?$/i.test(window.location.pathname);
+    const hasDeepQuery = ['drazba', 'tab', 'status', 'dokaz', 'id', 'confirmEmailChange'].some((k) => freshParams.has(k));
+    const isFreshDeepLink = !isSessionActive && (!isRootPathFresh || hasDeepQuery);
+    if (isFreshDeepLink) {
+      sessionStorage.setItem("session_tab_active", "true");
+    }
+    if (!isSessionActive && !isFreshDeepLink) {
       sessionStorage.setItem("session_tab_active", "true");
       setActiveView("grid");
       setSelectedCategories([]);
@@ -1670,7 +1799,7 @@ const MainApp: React.FC = () => {
       currentPath === "/sl" || currentPath === "/sl/"
     ) {
       const savedRoute = localStorage.getItem("last_active_route");
-      if (savedRoute && savedRoute !== "/" && savedRoute !== pathToRestore && !savedRoute.match(/^\/(en|de|sl)\/?$/)) {
+      if (!isFreshDeepLink && savedRoute && savedRoute !== "/" && savedRoute !== pathToRestore && !savedRoute.match(/^\/(en|de|sl)\/?$/)) {
         window.history.replaceState(null, "", savedRoute);
         pathToRestore = savedRoute;
       }
@@ -1721,6 +1850,20 @@ const MainApp: React.FC = () => {
       if (regionsToSet.length > 0) setSelectedRegions(regionsToSet);
       setSettingsTab(tabToSet);
 
+      // Deutscher Kommentar: Links aus E-Mails - ?status=<Auktion> oeffnet das Status-Fenster, ?dokaz=<Auktion> direkt das Nachweis-Formular
+      const statusParam = searchParams.get("status");
+      const proofParam = searchParams.get("dokaz");
+      if (proofParam) {
+        try { sessionStorage.setItem('timeline_open_proof', proofParam); } catch (e) {}
+      }
+      if (statusParam || proofParam) pendingTimelineRef.current = statusParam || proofParam;
+      // Deutscher Kommentar: Aeltere E-Mail-Links mit ?tab=... auf die echten Seiten abbilden
+      const legacyTab = searchParams.get("tab");
+      if (path === "/" && legacyTab && !searchParams.get("drazba")) {
+        const legacyMap: Record<string, string> = { settings: "/nastavitve", unsold: "/neprodano", winnings: "/moje-zmage", sold: "/prodano" };
+        if (legacyMap[legacyTab]) path = legacyMap[legacyTab];
+      }
+
       const drazbaQueryId = searchParams.get("drazba");
       const isAuctionPath = path.startsWith("/drazba") || path.startsWith("/auction") || path.startsWith("/auktion");
       const targetAuctionId = isAuctionPath ? id : (drazbaQueryId || null);
@@ -1752,10 +1895,19 @@ const MainApp: React.FC = () => {
             }
           }
           if (found) {
-            if (!canViewAuction(found, auth.currentUser, null)) {
+            // Deutscher Kommentar: Erst die wiederhergestellte Anmeldung abwarten, sonst wird der Verkaeufer/Gewinner einer beendeten Auktion beim Neuladen faelschlich auf die Startseite geworfen
+            try { await (auth as any).authStateReady?.(); } catch (e) {}
+            if (!canViewAuction(found, auth.currentUser, null) && !auth.currentUser && drazbaQueryId) {
+              // Deutscher Kommentar: Link aus einer E-Mail zu einer beendeten Auktion - erst anmelden, danach oeffnet sich das Ziel
+              try { sessionStorage.setItem('post_login_route', window.location.pathname + window.location.search); } catch (e) {}
+              toast.info("Za ogled te dražbe se prijavite.");
+              setAuthMode('login'); setAuthNonce((n) => n + 1);
+              setActiveView("login");
+            } else if (!canViewAuction(found, auth.currentUser, null) && !auth.currentUser) {
               toast.info("Dražba je zaključena.");
               setActiveView("grid");
             } else {
+              // Deutscher Kommentar: Angemeldete Nutzer laesst der Schutz-Effekt spaeter mit vollem Profil pruefen (Verkaeufer, Gewinner, Admin)
               setSelectedItem(found);
               setActiveView("detail");
             }
@@ -1851,6 +2003,19 @@ const MainApp: React.FC = () => {
         path.startsWith("/verifizierung")
       ) {
         setActiveView("verification");
+      } else if (path.startsWith("/zbirka") || path.startsWith("/collection") || path.startsWith("/sammlung")) {
+        if (id) {
+          setSelectedPackageId(id);
+          setActiveView("package");
+        } else {
+          setActiveView("grid");
+        }
+      } else if (path.startsWith("/arhiv") || path.startsWith("/archive") || path.startsWith("/archiv")) {
+        setActiveView("myArchive");
+      } else if (path.startsWith("/izplacila") || path.startsWith("/payouts") || path.startsWith("/auszahlungen")) {
+        setActiveView("payoutSetup");
+      } else if (path.startsWith("/kako-deluje") || path.startsWith("/how-it-works") || path.startsWith("/so-funktionierts")) {
+        setActiveView("howItWorks");
       } else {
         setActiveView("grid");
       }
@@ -1937,6 +2102,7 @@ const MainApp: React.FC = () => {
     }
   }, [receiptConfirmModal.isOpen]);
   const [timelineModalAuctionId, setTimelineModalAuctionId] = useState<string | null>(null);
+  const disputeStatesMap = useDisputeStatesMap();
   const [copiedAddressId, setCopiedAddressId] = useState<string | null>(null);
   const [markShippedModal, setMarkShippedModal] = useState<{
     isOpen: boolean;
@@ -1969,6 +2135,34 @@ const MainApp: React.FC = () => {
   const [prevzemLoading, setPrevzemLoading] = useState(false);
   const [prevzemAuctionTitle, setPrevzemAuctionTitle] = useState("");
   const [prevzemError, setPrevzemError] = useState<string | null>(null);
+
+  // Deutscher Kommentar: Bestaetigungslink der E-Mail-Aenderung aus der Mail einloesen (auch ohne Login)
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const tok = params.get('confirmEmailChange');
+    if (!tok) return;
+    params.delete('confirmEmailChange');
+    const cleanSearch = params.toString() ? `?${params.toString()}` : '';
+    window.history.replaceState({}, '', window.location.pathname + cleanSearch + window.location.hash);
+    (async () => {
+      try {
+        const r = await fetch('/api/auth/confirm-email-change', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: tok }),
+        });
+        const d = await r.json().catch(() => ({}));
+        if (r.ok) {
+          toast.success('E-poštni naslov je spremenjen. Prijavite se z novim naslovom.', { duration: 10000 });
+          try { await signOut(auth); } catch { /* ignorieren */ }
+        } else {
+          toast.error(d?.error || 'Spremembe e-poštnega naslova ni bilo mogoče potrditi.', { duration: 10000 });
+        }
+      } catch {
+        toast.error('Spremembe e-poštnega naslova ni bilo mogoče potrditi.');
+      }
+    })();
+  }, []);
 
   useEffect(() => {
     // Deutscher Kommentar: Fallback falls Parameter noch in URL stehen
@@ -2128,6 +2322,12 @@ const MainApp: React.FC = () => {
       navigateTo("settings", { settingsTab: 'personal' });
       return;
     }
+    if (notification.target === 'admin') {
+      // Deutscher Kommentar: Hinweis fuer Administratoren - direkt den Reiter mit den Reklamationen oeffnen
+      try { sessionStorage.setItem('admin_tab', 'disputes'); } catch (e) {}
+      navigateTo("adminAccounting");
+      return;
+    }
     if (notification.type === 'won' || notification.type === 'second_chance_offer' || notification.target === 'winnings') {
       navigateTo("winnings");
     } else if (notification.target === 'unsold' || notification.type === 'seller_decision' || notification.type === 'second_chance_failed') {
@@ -2135,6 +2335,10 @@ const MainApp: React.FC = () => {
     } else if (notification.type === 'review_received' || notification.target === 'reviews') {
       nextSellerTabRef.current = 'reviews';
       navigateToSellerProfile(userData?.id || auth.currentUser?.uid, userData?.username);
+    } else if (notification.target === 'messages' || notification.type === 'support_message') {
+      // Deutscher Kommentar: Rueckfrage der Plattform - direkt das Support-Gespraech oeffnen
+      const myId = userData?.id || auth.currentUser?.uid;
+      navigateTo("messages", notification.auction_id && myId ? { activeConversationId: `support_${notification.auction_id}_${myId}` } : {});
     } else if (notification.target === 'sold' || notification.type === 'second_chance_accepted' || notification.type === 'shipping_dispute' || notification.type === 'shipping_required' || notification.type === 'shipping_reminder') {
       navigateTo("mySold");
     } else if (notification.auction_id) {
@@ -2152,8 +2356,100 @@ const MainApp: React.FC = () => {
     }
   }, [auctions, navigateTo, user, userData]);
 
+  // Deutscher Kommentar: Zaehler fuer die Marken im Profilmenue (neu seit dem letzten Besuch der jeweiligen Seite)
+  const menuBadges = useMemo(() => {
+    const uid = userData?.id;
+    const out = { winnings: 0, unsold: 0, sold: 0 };
+    if (!uid) return out;
+    const nowMs = Date.now();
+    const ms = (v: any) => { const n = v ? new Date(v).getTime() : NaN; return Number.isFinite(n) ? n : 0; };
+    for (const a of auctions as any[]) {
+      const endMs = ms(a.endTime || a.end_time);
+      const ended = a.status === 'completed' || (endMs > 0 && endMs <= nowMs);
+      if (!ended || a.status === 'archived' || a.status === 'deleted') continue;
+      if (a.merged_into || a.post_auction_status === 'bundle_expired') continue;
+      const isMine = a.sellerId === uid || a.seller_id === uid;
+      const winner = a.winnerId || a.winner_id;
+      const unsold = isUnsoldEnded(a, nowMs);
+      if (isMine) {
+        if (unsold) {
+          if (nowMs - endMs > 30 * 24 * 60 * 60 * 1000) continue;
+          const dl = ms(a.payment_deadline);
+          const eventMs = Math.max(endMs, ms(a.seller_decision_requested_at), dl > 0 && dl <= nowMs ? dl : 0);
+          if (eventMs > lastSeenUnsold) out.unsold++;
+        } else if (winner) {
+          const eventMs = Math.max(endMs, ms(a.paid_at), ms(a.receipt_confirmed_at));
+          if (eventMs > lastSeenSold) out.sold++;
+        }
+      } else if (winner === uid && a.payment_status !== 'paid' && !unsold) {
+        if (endMs > lastSeenWinnings) out.winnings++;
+      }
+    }
+    return out;
+  }, [auctions, userData?.id, lastSeenUnsold, lastSeenSold, lastSeenWinnings]);
+
+  // Deutscher Kommentar: Geschuetzte Seite per Link ohne Anmeldung geoeffnet - zur Anmeldung fuehren und das Ziel merken
+  useEffect(() => {
+    if (isHydrating || isAuthLoading) return;
+    const protectedViews = ['winnings', 'mySold', 'myUnsold', 'settings', 'messages', 'myBids', 'watchlist', 'myArchive', 'payoutSetup', 'subscriptions'];
+    if (!user && protectedViews.includes(activeView as string) && initialDeepLinkRef.current) {
+      try { sessionStorage.setItem('post_login_route', initialDeepLinkRef.current); } catch (e) {}
+      initialDeepLinkRef.current = null;
+      toast.info("Za ogled te strani se prijavite.");
+      setAuthMode('login'); setAuthNonce((n) => n + 1);
+      setActiveView("login");
+    } else if (user) {
+      initialDeepLinkRef.current = null;
+    }
+  }, [isHydrating, isAuthLoading, user, activeView]);
+
+  // Deutscher Kommentar: Nach der Anmeldung das gemerkte Ziel oeffnen
+  useEffect(() => {
+    if (!user) return;
+    let route: string | null = null;
+    try { route = sessionStorage.getItem('post_login_route'); if (route) sessionStorage.removeItem('post_login_route'); } catch (e) {}
+    if (route && route.startsWith('/')) window.location.assign(route);
+  }, [user]);
+
+  // Deutscher Kommentar: Per Link angefordertes Status-Fenster oeffnen, sobald das Profil geladen ist
+  useEffect(() => {
+    if (isHydrating || !userData?.id || !pendingTimelineRef.current) return;
+    if (activeView !== 'winnings' && activeView !== 'mySold') return;
+    const aid = pendingTimelineRef.current;
+    pendingTimelineRef.current = null;
+    setTimelineModalAuctionId(aid);
+  }, [isHydrating, userData?.id, activeView]);
+
+  // Deutscher Kommentar: Reklamationszustaende laden, sobald eine der Listen offen ist, und nach dem Schliessen des Status-Fensters aktualisieren
+  useEffect(() => {
+    if (!userData?.id) return;
+    if (activeView !== 'winnings' && activeView !== 'mySold' && activeView !== 'detail') return;
+    if (timelineModalAuctionId) return;
+    refreshDisputeStates();
+  }, [activeView, userData?.id, timelineModalAuctionId]);
+
+  // Deutscher Kommentar: Ist die jeweilige Seite bereits offen, wenn etwas Neues eintrifft, bleibt die Marke nur kurz sichtbar und gilt dann als gesehen
+  useEffect(() => {
+    const map: Record<string, { count: number; key: string; set: (n: number) => void }> = {
+      mySold: { count: menuBadges.sold, key: 'last_seen_sold', set: setLastSeenSold },
+      myUnsold: { count: menuBadges.unsold, key: 'last_seen_unsold', set: setLastSeenUnsold },
+      winnings: { count: menuBadges.winnings, key: 'last_seen_winnings', set: setLastSeenWinnings }
+    };
+    const cur = map[activeView as string];
+    if (!cur || cur.count <= 0) return;
+    const timer = setTimeout(() => {
+      const now = Date.now();
+      try { localStorage.setItem(cur.key, now.toString()); } catch (e) {}
+      cur.set(now);
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [activeView, menuBadges.sold, menuBadges.unsold, menuBadges.winnings]);
+
   // Schutz fuer geschlossene Auktionen bei direkter Ansicht (DEL E)
   useEffect(() => {
+    // Deutscher Kommentar: Waehrend die Anmeldung bzw. das Profil noch laedt (z. B. direkt nach einem Neuladen) nicht urteilen
+    if (isAuthLoading) return;
+    if (user && !userData?.id) return;
     if (activeView === "detail" && selectedItem) {
       const current = auctions.find((a) => a.id === selectedItem.id) || selectedItem;
       if (!canViewAuction(current, user, userData)) {
@@ -2161,7 +2457,7 @@ const MainApp: React.FC = () => {
         setActiveView("grid");
       }
     }
-  }, [activeView, selectedItem, auctions, user, userData]);
+  }, [activeView, selectedItem, auctions, user, userData, isAuthLoading]);
 
   // Hook für Echtzeit-Polling von Benachrichtigungen
   const { notifications, markRead: markNotificationRead } = useNotifications(user, handleSelectNotification);
@@ -2353,12 +2649,59 @@ const MainApp: React.FC = () => {
     return auctions
       .filter(
         (a) =>
+          // Deutscher Kommentar: Teilartikel einer Sammelzahlung und abgelaufene Sammel-Dokumente nicht einzeln anzeigen
+          !(a as any).merged_into && a.post_auction_status !== 'bundle_expired' &&
           (((a as any).winner_id === userData.id || a.winnerId === userData.id || (a as any).second_winner_id === userData.id || (a as any).secondWinnerId === userData.id) || 
            (a.second_highest_bidder_id === userData.id && (a.post_auction_status === 'offered_2nd' || a.post_auction_status === 'awaiting_payment_2nd'))) &&
-          (a.status === "completed" || a.endTime.getTime() <= Date.now()),
+          (a.status === "completed" || a.endTime.getTime() <= Date.now()) &&
+          // Deutscher Kommentar: Abgelehnte/abgelaufene zweite Chance verschwindet bei Kaeufer2 aus der Liste (er war nie Erstgewinner)
+          !(((a as any).second_winner_id === userData.id || (a as any).secondWinnerId === userData.id) &&
+            (a as any).winner_id !== userData.id && a.winnerId !== userData.id &&
+            ['rejected_2nd', 'failed_2nd', 'unsold'].includes(String(a.post_auction_status))),
       )
       .sort((a, b) => b.endTime.getTime() - a.endTime.getTime());
   }, [auctions, userData?.id]);
+
+  // Deutscher Kommentar: Mehrere unbezahlte Gewinne desselben Pakets werden als eine Gruppe mit Sammelzahlung dargestellt
+  const winningsDisplayList = useMemo(() => {
+    const out: any[] = [];
+    const groups = new Map<string, any[]>();
+    const nowMs = Date.now();
+    const uid = userData?.id;
+    for (const a of currentUserWinnings as any[]) {
+      const pid = a.package_id || a.packageId;
+      const mine = (a.winner_id === uid || a.winnerId === uid);
+      if (pid && mine && !a.is_bundle && a.post_auction_status === 'awaiting_payment_1st' && a.payment_status !== 'paid') {
+        if (!groups.has(pid)) groups.set(pid, []);
+        groups.get(pid)!.push(a);
+      }
+    }
+    const done = new Set<string>();
+    for (const a of currentUserWinnings as any[]) {
+      const pid = a.package_id || a.packageId;
+      const items = pid ? groups.get(pid) : null;
+      if (items && items.length >= 2) {
+        const running = (auctions as any[]).some((x) => (x.package_id || x.packageId) === pid && x.status === 'active' && x.endTime.getTime() > nowMs);
+        if (!running) {
+          if (!done.has(pid)) {
+            done.add(pid);
+            const dl = Math.max(...items.map((x) => new Date(x.payment_deadline || 0).getTime() || 0));
+            out.push({ group: true, packageId: pid, title: a.package_title || 'Paket', items, deadlineMs: dl });
+          }
+          if (items.includes(a)) continue;
+        }
+      }
+      out.push({ group: false, item: a });
+    }
+    return out;
+  }, [currentUserWinnings, auctions, userData?.id]);
+
+  // Deutscher Kommentar: Einzelansicht eines Teilartikels aus einem Paket oeffnen
+  const openBundleItem = useCallback((id: string) => {
+    const it = (auctions as any[]).find((x) => x.id === id);
+    if (it) navigateTo('detail', { selectedItem: it });
+    else toast.info('Predmet ni več na voljo za ogled.');
+  }, [auctions, navigateTo]);
 
   // Pagination & Scroll
   const [baseItemsPerPage, setBaseItemsPerPage] = useState(12);
@@ -2546,13 +2889,14 @@ const MainApp: React.FC = () => {
   // Load transaction partner info automatically for paid auctions the user won or sold
   useEffect(() => {
     if (!user || !userData?.id) return;
-    const paidWinnings = currentUserWinnings.filter(a => a.payment_status === "paid" || a.post_auction_status === "paid" || a.post_auction_status === "completed" || a.status === "completed");
+    // Deutscher Kommentar: Partner-Info nur fuer bezahlte/zugestellte Auktionen laden (sonst 404/403 fuer unverkaufte oder fremde Auktionen)
+    const paidWinnings = currentUserWinnings.filter(a => a.payment_status === "paid" || a.post_auction_status === "paid" || a.post_auction_status === "delivered");
     const currentUserSold = auctions.filter(
       (a) =>
         (a.sellerId === userData.id || (a as any).seller_id === userData.id) &&
         (a.status === "completed" || a.endTime.getTime() <= Date.now())
     );
-    const paidSold = currentUserSold.filter(a => a.payment_status === "paid" || a.post_auction_status === "paid" || a.post_auction_status === "completed" || a.status === "completed");
+    const paidSold = currentUserSold.filter(a => a.payment_status === "paid" || a.post_auction_status === "paid" || a.post_auction_status === "delivered");
 
     const allPaid = [...paidWinnings, ...paidSold];
     allPaid.forEach((a) => {
@@ -3194,6 +3538,8 @@ const MainApp: React.FC = () => {
           }
           
           const payload = {
+            // Deutscher Kommentar: Bei erneuter Veroeffentlichung wird die bestehende Auktion ueberschrieben statt dupliziert
+            ...(itemData.id ? { id: itemData.id } : {}),
             title: { SLO: itemData.title?.SLO || itemData.title, EN: itemData.title?.SLO || itemData.title, DE: itemData.title?.SLO || itemData.title },
             description: { SLO: itemData.description, EN: itemData.description, DE: itemData.description },
             current_price: parseInt(itemData.startingPrice),
@@ -3244,6 +3590,7 @@ const MainApp: React.FC = () => {
       }
 
       toast.success("Zbirka je uspešno objavljena!");
+      setRepublishData(null);
       navigateTo("grid", {}, { scrollToTop: true });
       requestAnimationFrame(() => window.scrollTo({ top: 0, behavior: "instant" }));
       setCreateMode("choice");
@@ -3549,11 +3896,12 @@ const MainApp: React.FC = () => {
                })
              });
              if (!emailRes.ok) {
-               throw new Error("E-poštnega naslova ni bilo mogoče spremeniti. Poskusite znova.");
+               const errBody = await emailRes.json().catch(() => ({}));
+               throw new Error(errBody?.error || "E-poštnega naslova ni bilo mogoče spremeniti. Poskusite znova.");
              }
              emailChangeSent = true;
           } catch (e: any) {
-             throw new Error("E-poštnega naslova ni bilo mogoče spremeniti. Poskusite znova.");
+             throw new Error(e?.message || "E-poštnega naslova ni bilo mogoče spremeniti. Poskusite znova.");
           }
         }
 
@@ -3563,9 +3911,10 @@ const MainApp: React.FC = () => {
           username: data.username ?? '',
           user_type: (userData as any)?.user_type || (userData as any)?.userType || 'individual',
           company_name: data.companyName ?? '',
-          street_address: data.street ?? data.companyStreet ?? '',
-          postal_code: data.postalCode ?? data.companyPostalCode ?? '',
-          city: data.city ?? data.companyCity ?? '',
+          // Deutscher Kommentar: Bei Unternehmen steht die Adresse in den Firmenfeldern; leere Privatfelder duerfen sie nicht verdraengen
+          street_address: data.street || data.companyStreet || '',
+          postal_code: data.postalCode || data.companyPostalCode || '',
+          city: data.city || data.companyCity || '',
           country: data.countryCode || 'SI',
           phone: data.phone ?? '',
           tax_id: data.taxNumber ?? '',
@@ -3607,7 +3956,7 @@ const MainApp: React.FC = () => {
         throw err;
       }
     },
-    [userData?.id, userData?.email, t],
+    [userData, t],
   );
 
   const getFilteredAuctions = useMemo(() => {
@@ -3760,6 +4109,26 @@ const MainApp: React.FC = () => {
           }}
           onBack={() => {
             goBack("grid");
+          }}
+          onRepublishSingle={(item) => handleDirectQuickRepublish(item, { detachPackage: true })}
+          onRepublishAllUnsold={(unsold) => handleDirectQuickRepublishPackage(unsold)}
+          onOfferSecond={(item) => openSecondOfferModal(item)}
+          onDeletePackage={async () => {
+            if (!window.confirm("Ste prepričani, da želite izbrisati celoten paket (vse predmete, ponudbe in zasebne podatke)? Dejanja ni mogoče razveljaviti.")) return;
+            try {
+              const r = await fetch('/api/packages/delete', {
+                method: 'POST',
+                headers: await getAuthHeaders({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ package_id: selectedPackageId })
+              });
+              const d = await r.json().catch(() => ({}));
+              if (!r.ok) throw new Error(d.error || "Paketa ni bilo mogoče izbrisati.");
+              toast.success(d.message || "Paket je izbrisan.");
+              fetchAuctions();
+              goBack("grid");
+            } catch (err: any) {
+              toast.error(friendlyError(err, "Paketa ni bilo mogoče izbrisati."));
+            }
           }}
         />
       );
@@ -4095,7 +4464,7 @@ const MainApp: React.FC = () => {
                     region: itemData.region || "Osrednjeslovenska",
                     category: itemData.category || "Ostalo",
                     condition: getConditionTranslations(itemData.condition || "Rabljeno"),
-                    specifications: {},
+                    specifications: itemData.specifications || {},
                     winner_id: null,
                     winnerId: null,
                     payment_status: 'unpaid',
@@ -4243,6 +4612,7 @@ const MainApp: React.FC = () => {
                 registration_number: data.regNumber || '',
                 company_name: data.companyName || '',
                 representative: data.representative || '',
+                ...(type === 'business' ? { vat_status: data.vatStatus || 'exempt_small', vat_id: data.vatId || '' } : {}),
               };
 
               console.log("Updating verification data via API:", updatePayload);
@@ -4376,15 +4746,15 @@ const MainApp: React.FC = () => {
       break;
     case "myBids":
       content = (
-        <div className="max-w-[1600px] mx-auto py-16 px-6 animate-in">
+        <div className="max-w-[1600px] mx-auto py-6 sm:py-8 px-3 sm:px-5 animate-in">
           <button
             onClick={() => goBack("grid")}
-            className="flex items-center gap-2 text-slate-400 mb-10 font-black uppercase text-[10px] tracking-widest hover:text-[#0A1128] transition-colors"
+            className="flex items-center gap-2 text-slate-400 mb-5 font-black uppercase text-[10px] tracking-widest hover:text-[#0A1128] transition-colors"
           >
             <ArrowLeft size={16} /> {t("back")}
           </button>
-          <div className="bg-white rounded-[4rem] p-12 shadow-2xl border border-slate-100 min-h-[500px]">
-            <div className="flex items-center gap-6 mb-12">
+          <div className="bg-white rounded-3xl sm:rounded-[2.5rem] p-4 sm:p-6 lg:p-8 shadow-2xl border border-slate-100 min-h-[500px]">
+            <div className="flex items-center gap-4 sm:gap-6 mb-6 sm:mb-8">
               <div className="bg-[#FEBA4F] p-4 rounded-3xl shadow-lg shadow-[#FEBA4F]/20">
                 <Gavel size={40} className="text-[#0A1128]" />
               </div>
@@ -4399,7 +4769,10 @@ const MainApp: React.FC = () => {
             </div>
 
             <div
-              className="auction-grid"
+              className="grid gap-8 justify-center"
+              style={{
+                gridTemplateColumns: "repeat(auto-fit, minmax(320px, 320px))",
+              }}
             >
               {auctions
                 .filter(
@@ -4470,15 +4843,15 @@ const MainApp: React.FC = () => {
       break;
     case "winnings":
       content = (
-        <div className="max-w-[1600px] mx-auto py-16 px-6 animate-in">
+        <div className="max-w-[1600px] mx-auto py-6 sm:py-8 px-3 sm:px-5 animate-in">
           <button
             onClick={() => goBack("grid")}
-            className="flex items-center gap-2 text-slate-400 mb-10 font-black uppercase text-[10px] tracking-widest hover:text-[#0A1128] transition-colors"
+            className="flex items-center gap-2 text-slate-400 mb-5 font-black uppercase text-[10px] tracking-widest hover:text-[#0A1128] transition-colors"
           >
             <ArrowLeft size={16} /> Nazaj
           </button>
-          <div className="bg-white rounded-[4rem] p-12 shadow-2xl border border-slate-100 min-h-[500px]">
-            <div className="flex items-center gap-6 mb-12">
+          <div className="bg-white rounded-3xl sm:rounded-[2.5rem] p-4 sm:p-6 lg:p-8 shadow-2xl border border-slate-100 min-h-[500px]">
+            <div className="flex items-center gap-4 sm:gap-6 mb-6 sm:mb-8">
               <div className="bg-[#FEBA4F] p-4 rounded-3xl shadow-lg shadow-[#FEBA4F]/20">
                 <Trophy size={40} className="text-[#0A1128]" />
               </div>
@@ -4500,9 +4873,21 @@ const MainApp: React.FC = () => {
                   </p>
                 </div>
               ) : (
-                currentUserWinnings.map((wonItem) => (
+                winningsDisplayList.map((entry: any) => entry.group ? (
+                  <PackageWinGroup
+                    key={`grp_${entry.packageId}`}
+                    packageId={entry.packageId}
+                    title={entry.title}
+                    items={entry.items}
+                    deadlineMs={entry.deadlineMs}
+                    onOpenItem={openBundleItem}
+                    onBundleCreated={() => fetchAuctions()}
+                  />
+                ) : (
+                  (({ item: wonItem }) => (
                   <WonAuctionItem
                     key={wonItem.id}
+                    onOpenBundleItem={openBundleItem}
                     wonItem={wonItem}
                     language={language}
                     t={t}
@@ -4523,6 +4908,7 @@ const MainApp: React.FC = () => {
                     user={user}
                     setDeliveryMethodModal={setDeliveryMethodModal}
                   />
+                  ))(entry)
                 ))
               )}
             </div>
@@ -4536,18 +4922,19 @@ const MainApp: React.FC = () => {
           (a.sellerId === userData.id ||
             (a as any).seller_id === userData.id) &&
           (a.status === "completed" || new Date(a.endTime) <= new Date()) &&
+          !(a as any).merged_into && a.post_auction_status !== 'bundle_expired' &&
           !!(a.winnerId || (a as any).winner_id),
       ).sort((a, b) => new Date(b.endTime).getTime() - new Date(a.endTime).getTime()); // najnovejša zaključena na vrhu
       content = (
-        <div className="max-w-[1600px] mx-auto py-16 px-6 animate-in">
+        <div className="max-w-[1600px] mx-auto py-6 sm:py-8 px-3 sm:px-5 animate-in">
           <button
             onClick={() => goBack("grid")}
-            className="flex items-center gap-2 text-slate-400 mb-10 font-black uppercase text-[10px] tracking-widest hover:text-[#0A1128] transition-colors"
+            className="flex items-center gap-2 text-slate-400 mb-5 font-black uppercase text-[10px] tracking-widest hover:text-[#0A1128] transition-colors"
           >
             <ArrowLeft size={16} /> Nazaj
           </button>
-          <div className="bg-white rounded-[4rem] p-12 shadow-2xl border border-slate-100 min-h-[500px]">
-            <div className="flex items-center gap-6 mb-12">
+          <div className="bg-white rounded-3xl sm:rounded-[2.5rem] p-4 sm:p-6 lg:p-8 shadow-2xl border border-slate-100 min-h-[500px]">
+            <div className="flex items-center gap-4 sm:gap-6 mb-6 sm:mb-8">
               <div className="bg-[#FEBA4F] p-4 rounded-3xl shadow-lg shadow-[#FEBA4F]/20">
                 <CreditCard size={40} className="text-[#0A1128]" />
               </div>
@@ -4572,7 +4959,10 @@ const MainApp: React.FC = () => {
                 currentUserSold.map((soldItem) => {
                   const winnerId = soldItem.winnerId || (soldItem as any).winner_id || soldItem.second_highest_bidder_id;
                   const buyer = transactionPartners.get(soldItem.id) || null;
-                   const effectiveDelivery = soldItem.delivery_method || soldItem.selected_delivery || deliveryMethodsMap[soldItem.id];
+                   // Deutscher Kommentar: Hat der Verkaeufer nur eine Uebergabeart angeboten, steht sie fest; bei "beides" waehlt allein der Kaeufer (vor der Zahlung)
+                   const sellerOption = (soldItem as any).delivery_option;
+                   const effectiveDelivery = soldItem.delivery_method || soldItem.selected_delivery || deliveryMethodsMap[soldItem.id]
+                     || (sellerOption === 'shipping_only' ? 'post' : sellerOption === 'pickup_only' ? 'pickup' : undefined);
                    const isPostalShipping = effectiveDelivery === "post" ||
                      effectiveDelivery === "shipping" ||
                      (soldItem as any).delivery_option === "shipping_only";
@@ -4583,6 +4973,9 @@ const MainApp: React.FC = () => {
                      (soldItem as any).received_at ||
                      ["DELIVERED", "COMPLETED"].includes(soldItem.post_auction_status)
                    );
+
+                  // Deutscher Kommentar: Erstattete Verkaeufe (Reklamation zugunsten des Kaeufers) eigens kennzeichnen
+                  const soldRefunded = (soldItem as any).payment_status === "refunded" || soldItem.post_auction_status === "refunded" || disputeStatesMap[soldItem.id]?.state === "resolved_refund";
 
                   const buyerName = buyer?.company_name
                     ? buyer.company_name
@@ -4598,7 +4991,7 @@ const MainApp: React.FC = () => {
                   return (
                     <div
                       key={soldItem.id}
-                      className="grid grid-cols-1 sm:grid-cols-[7rem_minmax(0,1fr)] lg:grid-cols-[8.5rem_minmax(0,1fr)_19rem] items-start gap-4 lg:gap-6 p-4 sm:p-6 rounded-3xl md:rounded-[2.5rem] border-2 border-slate-100 hover:border-[#FEBA4F] transition-colors group bg-white shadow-sm"
+                      className="grid grid-cols-1 sm:grid-cols-[7rem_minmax(0,1fr)] lg:grid-cols-[8.5rem_minmax(0,1fr)_23rem] xl:grid-cols-[8.5rem_minmax(0,1fr)_28rem] items-start gap-4 lg:gap-6 p-4 sm:p-6 rounded-3xl md:rounded-[2.5rem] border-2 border-slate-100 hover:border-[#FEBA4F] transition-colors group bg-white shadow-sm"
                     >
                       <div
                         className="w-24 h-24 md:w-32 md:h-32 shrink-0 bg-slate-100 rounded-2xl md:rounded-3xl overflow-hidden shadow-md group-hover:scale-105 transition-transform cursor-pointer"
@@ -4627,6 +5020,22 @@ const MainApp: React.FC = () => {
                             language as keyof typeof soldItem.title
                           ] || soldItem.title.SLO}
                         </h3>
+                        <DisputeStatusBanner
+                          auctionId={soldItem.id}
+                          role="seller"
+                          className="mb-3"
+                          onOpenTimeline={(aid) => setTimelineModalAuctionId(aid)}
+                          onOpenSupportChat={(aid) => navigateTo("messages", { activeConversationId: `support_${aid}_${userData?.id}` })}
+                        />
+                        {(soldItem as any).is_bundle && Array.isArray((soldItem as any).bundle_items) && (
+                          <>
+                            <BundleItemsList items={(soldItem as any).bundle_items} onOpenItem={openBundleItem} />
+                            {(soldItem as any).bundle_mixed_pickup && (
+                              <p className="mt-2 text-[11px] font-bold text-slate-500">Paket vsebuje predmet samo za osebni prevzem – celoten paket se prevzame osebno (brez poštnine).</p>
+                            )}
+                            <ShippingRequestBox bundle={soldItem as any} role="seller" />
+                          </>
+                        )}
                         <div className="flex flex-wrap items-center gap-4 text-sm font-bold text-slate-400">
                           <span className="flex items-center gap-1.5">
                             <Gavel size={16} /> Prodajna cena:{" "}
@@ -4638,9 +5047,13 @@ const MainApp: React.FC = () => {
                               })}
                             </span>
                           </span>
-                          {soldItem.payment_status === "paid" ? (
+                          {soldItem.payment_status === "paid" && !soldRefunded ? (
                             <span className="bg-green-100 text-green-700 px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-widest flex items-center gap-1.5">
                               <CheckCircle2 size={12} /> Plačano
+                            </span>
+                          ) : soldRefunded ? (
+                            <span className="bg-slate-200 text-slate-700 px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-widest flex items-center gap-1.5">
+                              <CheckCircle2 size={12} /> Spor rešen – denar vrnjen kupcu
                             </span>
                           ) : soldItem.post_auction_status === "failed_1st" ? (
                             <span className="bg-red-100 text-red-700 px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-widest flex items-center gap-1.5">
@@ -4662,7 +5075,7 @@ const MainApp: React.FC = () => {
                         </div>
 
                         {/* SHIPPING DETAILS BOX (WHEN POSTAL DELIVERY) */}
-                        {isPostalShipping && (
+                        {isPostalShipping && !soldRefunded && (
                           <div className="mt-4 p-4 rounded-2xl bg-slate-50 border border-slate-200">
                             <div className="flex flex-wrap items-center justify-between gap-2 mb-3 pb-3 border-b border-slate-200">
                               <span className="text-xs font-black uppercase tracking-wider text-[#0A1128] flex items-center gap-1.5">
@@ -4868,18 +5281,9 @@ const MainApp: React.FC = () => {
                                 : "Pošiljanje po pošti"}
                             </div>
                           ) : !isFinished ? (
-                            <button
-                              onClick={() =>
-                                setDeliveryMethodModal({
-                                  isOpen: true,
-                                  auctionId: soldItem.id,
-                                  deliveryMethod: null,
-                                })
-                              }
-                              className="text-xs font-bold text-[#0A1128] border-2 border-slate-200 px-4 py-2 rounded-xl hover:border-[#FEBA4F] hover:text-[#FEBA4F] transition-colors whitespace-nowrap"
-                            >
-                              Izberi način predaje
-                            </button>
+                            <div className="text-xs font-bold text-slate-500 bg-slate-50 px-3.5 py-1.5 rounded-xl border border-slate-100 text-center">
+                              Način predaje izbere kupec pred plačilom
+                            </div>
                           ) : null}
                         </div>
                       </div>
@@ -4902,6 +5306,7 @@ const MainApp: React.FC = () => {
           (a.sellerId === userData.id ||
             (a as any).seller_id === userData.id) &&
           (a.status === "completed" || new Date(a.endTime).getTime() <= nowMs) &&
+          !(a as any).merged_into && !(a as any).is_bundle &&
           (
             a.post_auction_status === "unsold" || 
             a.post_auction_status === "unpaid" || 
@@ -4950,16 +5355,16 @@ const MainApp: React.FC = () => {
 
 
       content = (
-        <div className="max-w-[1600px] mx-auto py-16 px-6 animate-in">
+        <div className="max-w-[1600px] mx-auto py-6 sm:py-8 px-3 sm:px-5 animate-in">
           <button
             onClick={() => goBack("grid")}
-            className="flex items-center gap-2 text-slate-400 mb-10 font-black uppercase text-[10px] tracking-widest hover:text-[#0A1128] transition-colors"
+            className="flex items-center gap-2 text-slate-400 mb-5 font-black uppercase text-[10px] tracking-widest hover:text-[#0A1128] transition-colors"
           >
             <ArrowLeft size={16} /> Nazaj
           </button>
 
-          <div className="bg-white rounded-[4rem] p-12 shadow-2xl border border-slate-100 min-h-[500px]">
-            <div className="flex items-center gap-6 mb-12">
+          <div className="bg-white rounded-3xl sm:rounded-[2.5rem] p-4 sm:p-6 lg:p-8 shadow-2xl border border-slate-100 min-h-[500px]">
+            <div className="flex items-center gap-4 sm:gap-6 mb-6 sm:mb-8">
               <div className="bg-slate-100 p-4 rounded-3xl shadow-lg">
                 <MessageSquare size={40} className="text-slate-400" />
               </div>
@@ -5006,7 +5411,7 @@ const MainApp: React.FC = () => {
                         >
                           <Trash2 size={20} className="transition-transform group-hover/btn:scale-110" />
                         </button>
-                        <div className="relative w-32 h-32 cursor-pointer group-hover:scale-105 transition-transform" onClick={() => {}}>
+                        <div className="relative w-32 h-32 cursor-pointer group-hover:scale-105 transition-transform" title="Odpri predmete paketa" onClick={() => navigateTo("package", { selectedPackageId: pkg.package_id })}>
                            <SignedImg src={firstItem.images[0]} className="w-full h-full rounded-3xl object-cover shadow-md" alt="Package preview" />
                            <div className="absolute -bottom-3 -right-3 bg-blue-600 text-white w-10 h-10 rounded-full flex items-center justify-center font-black border-4 border-white">
                              {items.length}
@@ -5014,9 +5419,20 @@ const MainApp: React.FC = () => {
                         </div>
                         <div className="flex-1 text-center md:text-left">
                           <div className="inline-block px-3 py-1 bg-blue-100 text-blue-700 text-[10px] font-black uppercase tracking-widest rounded-full mb-2">Neprodan paket</div>
-                          <h3 className="text-2xl font-black uppercase tracking-tighter text-slate-500 mb-2">
-                            {items.length} neprodanih predmetov iz paketa
+                          {/* Deutscher Kommentar: Titel oeffnet die Paketansicht mit allen Artikeln; von dort geht es zur einzelnen Auktion */}
+                          <h3
+                            className="text-2xl font-black uppercase tracking-tighter text-slate-500 mb-2 cursor-pointer hover:text-[#0A1128] transition-colors"
+                            onClick={() => navigateTo("package", { selectedPackageId: pkg.package_id })}
+                          >
+                            {(firstItem as any).package_title ? `${(firstItem as any).package_title}: ` : ''}{items.length} neprodanih predmetov iz paketa
                           </h3>
+                          <button
+                            type="button"
+                            onClick={() => navigateTo("package", { selectedPackageId: pkg.package_id })}
+                            className="text-xs font-black uppercase tracking-widest text-blue-700 hover:text-[#0A1128] underline mb-2"
+                          >
+                            Poglej predmete paketa
+                          </button>
                           <div className="flex flex-wrap items-center justify-center md:justify-start gap-4 text-sm font-bold text-slate-400">
                             <span className="flex items-center gap-1.5">
                               <Calendar size={16} /> Končano: {new Date(firstItem.endTime).toLocaleDateString("sl-SI")}
@@ -5157,6 +5573,13 @@ const MainApp: React.FC = () => {
                         >
                           <Upload size={16} /> Uredi in objavi
                         </button>
+                        <button
+                          onClick={() => handleDeleteUnsold(soldItem)}
+                          disabled={isQuickRepublishing === soldItem.id}
+                          className="bg-white text-red-600 border-2 border-red-200 px-4 md:px-8 py-3 md:py-4 rounded-2xl font-black uppercase tracking-widest text-xs md:text-sm hover:bg-red-50 transition-all flex items-center justify-center gap-2 disabled:opacity-50"
+                        >
+                          <Trash2 size={16} /> Izbriši
+                        </button>
                       </div>
                     </div>
                   );
@@ -5213,17 +5636,27 @@ const MainApp: React.FC = () => {
         />
       );
       break;
+    case "howItWorks":
+      content = (
+        <HowItWorksView
+          language={language}
+          isLoggedIn={isLoggedIn}
+          onNavigate={(view) => navigateTo(view)}
+          onBack={() => goBack("grid")}
+        />
+      );
+      break;
     case "watchlist":
       content = (
-        <div className="max-w-[1600px] mx-auto py-16 px-6 animate-in">
+        <div className="max-w-[1600px] mx-auto py-6 sm:py-8 px-3 sm:px-5 animate-in">
           <button
             onClick={() => goBack("grid")}
-            className="flex items-center gap-2 text-slate-400 mb-10 font-black uppercase text-[10px] tracking-widest hover:text-[#0A1128] transition-colors"
+            className="flex items-center gap-2 text-slate-400 mb-5 font-black uppercase text-[10px] tracking-widest hover:text-[#0A1128] transition-colors"
           >
             <ArrowLeft size={16} /> Nazaj
           </button>
-          <div className="bg-white rounded-[4rem] p-12 shadow-2xl border border-slate-100 min-h-[500px]">
-            <div className="flex items-center gap-6 mb-12">
+          <div className="bg-white rounded-3xl sm:rounded-[2.5rem] p-4 sm:p-6 lg:p-8 shadow-2xl border border-slate-100 min-h-[500px]">
+            <div className="flex items-center gap-4 sm:gap-6 mb-6 sm:mb-8">
               <div className="bg-[#FEBA4F] p-4 rounded-3xl shadow-lg shadow-[#FEBA4F]/20">
                 <Eye size={40} className="text-[#0A1128]" />
               </div>
@@ -5238,7 +5671,10 @@ const MainApp: React.FC = () => {
             </div>
 
             <div
-              className="auction-grid"
+              className="grid gap-8 justify-center"
+              style={{
+                gridTemplateColumns: "repeat(auto-fit, minmax(320px, 320px))",
+              }}
             >
               {auctions
                 .filter((a) => Array.from(new Set([...watchedIds, ...watchlistSnapshot])).includes(a.id))
@@ -5492,7 +5928,10 @@ const MainApp: React.FC = () => {
 
                       {/* Render Standalone Auctions */}
                       <div
-                        className="auction-grid"
+                        className="grid gap-8 justify-center"
+                        style={{
+                          gridTemplateColumns: "repeat(auto-fit, minmax(320px, 320px))",
+                        }}
                       >
                         {standaloneItems.map((item) => (
                           <AuctionCard
@@ -5880,13 +6319,35 @@ const MainApp: React.FC = () => {
   };
 
   
-  const handleDirectQuickRepublish = async (item: any) => {
+  // Deutscher Kommentar: detachPackage loest den Artikel aus dem Paket (Einzelveroeffentlichung aus der Paketansicht)
+  // Deutscher Kommentar: Unverkaufte Auktion endgueltig loeschen
+  const handleDeleteUnsold = async (item: any) => {
+    if (!window.confirm("Ste prepričani, da želite dražbo izbrisati? Dejanja ni mogoče razveljaviti.")) return;
+    try {
+      setIsQuickRepublishing(item.id);
+      const res = await fetch('/api/auctions/delete-unsold', {
+        method: 'POST',
+        headers: await getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ auction_id: item.id })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Napaka pri brisanju dražbe.");
+      toast.success(data.message || "Dražba je izbrisana.");
+      fetchAuctions();
+    } catch (err: any) {
+      toast.error(friendlyError(err, "Napaka pri brisanju dražbe."));
+    } finally {
+      setIsQuickRepublishing(null);
+    }
+  };
+
+  const handleDirectQuickRepublish = async (item: any, opts?: { detachPackage?: boolean }) => {
     try {
       setIsQuickRepublishing(item.id);
       const res = await fetch('/api/auctions/republish', {
         method: 'POST',
         headers: await getAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ auction_id: item.id })
+        body: JSON.stringify({ auction_id: item.id, detach_package: opts?.detachPackage === true })
       });
       const data = await res.json();
       if (!res.ok) {
@@ -5905,7 +6366,13 @@ const MainApp: React.FC = () => {
   const handleDirectQuickRepublishPackage = async (items: any[]) => {
     try {
       setIsQuickRepublishing("package");
-      for (const item of items) {
+      // Deutscher Kommentar: Verkaufte, bezahlte oder auf Zahlung wartende Artikel gehen nie erneut in den Verkauf
+      const republishable = items.filter((it) => isUnsoldEnded(it));
+      if (republishable.length === 0) {
+        toast.error("V tej zbirki ni neprodanih predmetov za ponovno objavo.");
+        return;
+      }
+      for (const item of republishable) {
         const res = await fetch('/api/auctions/republish', {
           method: 'POST',
           headers: await getAuthHeaders({ 'Content-Type': 'application/json' }),
@@ -6178,6 +6645,7 @@ const MainApp: React.FC = () => {
           </div>
         )}
         <Header
+          onHowItWorks={() => navigateTo("howItWorks")}
           onHome={() => {
             setCategoryFilters({ delivery_options: [], conditions: [], specifications: {} });
             navigateTo("grid", {
@@ -6250,6 +6718,9 @@ const MainApp: React.FC = () => {
           }}
           onAcceptTerms={() => navigateTo("acceptTerms")}
           notifications={notifications}
+          newWinningsCount={menuBadges.winnings}
+          unsoldBadgeCount={menuBadges.unsold}
+          soldBadgeCount={menuBadges.sold}
           onMarkNotificationRead={markNotificationRead}
           onSelectNotification={handleSelectNotification}
           isTermsBarReady={showBannerDelayPassed && !isAuthLoading}

@@ -63,9 +63,9 @@ export const SHARE_TARGETS = (url: string, text: string, isTouch = false): Share
     { id: 'x', label: 'X', href: `https://twitter.com/intent/tweet?url=${u}&text=${tx}`, color: '#000000', kind: 'link' },
     { id: 'email', label: 'E-mail', href: `mailto:?subject=${tx}&body=${both}`, color: '#64748B', kind: 'link' },
   ];
-  if (isTouch) {
-    // Messenger-App-Link funktioniert nur auf Mobilgeraeten mit installierter App
-    list.splice(2, 0, { id: 'messenger', label: 'Messenger', href: `fb-messenger://share/?link=${u}`, color: '#0A7CFF', kind: 'link' });
-  }
+  // Deutscher Kommentar: Messenger - auf Mobilgeraeten per App-Link; am Desktop gibt es ohne Facebook-App-ID keinen Teilen-Link, daher Link kopieren und messenger.com oeffnen
+  list.splice(2, 0, isTouch
+    ? { id: 'messenger', label: 'Messenger', href: `fb-messenger://share/?link=${u}`, color: '#0A7CFF', kind: 'link' }
+    : { id: 'messenger', label: 'Messenger', href: 'https://www.messenger.com/', color: '#0A7CFF', kind: 'copy' });
   return list;
 };

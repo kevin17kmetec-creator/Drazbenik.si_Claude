@@ -2,6 +2,7 @@ import React from 'react';
 import { Resend } from './localizedResend';
 import { render } from '@react-email/render';
 import { AuctionEmailTemplate, AuctionEmailProps, EmailType } from '../emails/AuctionEmailTemplate';
+import { adminDb } from '../lib/firebase-admin';
 
 let resendClient: Resend | null = null;
 
@@ -29,6 +30,33 @@ export function getEmailFrom(): string {
   return process.env.EMAIL_FROM || 'dražbenik.si <obvestila@drazbenik.si>';
 }
 
+// Deutscher Kommentar: Bildangabe (URL, Speicherpfad oder Objekt mit url) in eine oeffentlich ladbare URL umwandeln
+export function normalizeAuctionImage(raw: any): string | undefined {
+  const v = raw && typeof raw === 'object' ? (raw.url || raw.src || raw.path) : raw;
+  if (typeof v !== 'string' || !v.trim()) return undefined;
+  const t = v.trim();
+  if (/^https?:\/\//i.test(t)) return t;
+  if (/^(blob:|data:)/i.test(t)) return undefined;
+  return `https://storage.googleapis.com/auction-images/${t.replace(/^\/+/, '')}`;
+}
+
+// Deutscher Kommentar: Erstes Foto der Auktion fuer die E-Mail bestimmen - uebergebenes Bild, sonst aus dem Auktionsdokument (ID steckt im Link ?drazba=...)
+async function resolveAuctionImage(props: AuctionEmailProps): Promise<string | undefined> {
+  const given = normalizeAuctionImage(props.auctionImageUrl);
+  if (given) return given;
+  const m = /[?&]drazba=([^&#]+)/.exec(`${props.auctionUrl || ''} ${props.paymentUrl || ''}`);
+  if (!m) return undefined;
+  try {
+    const snap: any = await adminDb.collection('auctions').doc(decodeURIComponent(m[1])).get();
+    const data: any = typeof snap?.data === 'function' ? snap.data() : null;
+    const first = Array.isArray(data?.images) ? data.images[0] : undefined;
+    return normalizeAuctionImage(first);
+  } catch (e: any) {
+    console.warn('[EMAIL] Auktionsbild konnte nicht geladen werden:', e?.message);
+    return undefined;
+  }
+}
+
 /**
  * Send an auction email using React Email template and Resend
  */
@@ -43,7 +71,8 @@ export async function sendAuctionEmail(
   }
 
   try {
-    const html = await render(React.createElement(AuctionEmailTemplate, templateProps));
+    const auctionImageUrl = await resolveAuctionImage(templateProps);
+    const html = await render(React.createElement(AuctionEmailTemplate, { ...templateProps, auctionImageUrl }));
     const resend = getResend();
     const from = getEmailFrom();
 

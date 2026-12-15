@@ -47,7 +47,15 @@ export const AccountingView: React.FC<AccountingViewProps> = ({ user, userData, 
   const [selectedYear, setSelectedYear] = useState<number>(currentDate.getFullYear());
   const [selectedMonth, setSelectedMonth] = useState<string>(String(currentDate.getMonth() + 1).padStart(2, '0'));
   const [selectedType, setSelectedType] = useState<string>('ALL');
-  const [adminTab, setAdminTab] = useState<'accounting' | 'disputes' | 'alerts' | 'users' | 'auctions' | 'promotions' | 'commission' | 'reset'>('accounting');
+  const [adminTab, setAdminTab] = useState<'accounting' | 'disputes' | 'alerts' | 'users' | 'auctions' | 'promotions' | 'commission' | 'reset'>(() => {
+    // Deutscher Kommentar: Gewaehlter Admin-Reiter bleibt nach einem Neuladen erhalten
+    try {
+      const saved = sessionStorage.getItem('admin_tab') as any;
+      if (['accounting', 'disputes', 'alerts', 'users', 'auctions', 'promotions', 'commission', 'reset'].includes(saved)) return saved;
+    } catch (e) {}
+    return 'accounting';
+  });
+  React.useEffect(() => { try { sessionStorage.setItem('admin_tab', adminTab); } catch (e) {} }, [adminTab]);
   const [lookupUserId, setLookupUserId] = useState<string | null>(null);
 
   const [documents, setDocuments] = useState<AccountingDoc[]>([]);

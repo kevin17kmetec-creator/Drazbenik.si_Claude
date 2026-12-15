@@ -57,6 +57,8 @@ interface NotificationBellProps {
   onMarkRead: (id?: string, all?: boolean) => void;
   onSelectNotification: (notification: NotificationItem) => void;
   language?: string;
+  // Deutscher Kommentar: Ohne eigenen Rahmen, wenn die Schaltflaeche in einer Gruppe in der Kopfzeile sitzt
+  compact?: boolean;
 }
 
 export const NotificationBell: React.FC<NotificationBellProps> = ({
@@ -64,6 +66,7 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
   onMarkRead,
   onSelectNotification,
   language = 'SLO',
+  compact = false,
 }) => {
   const L = normalizeLang(language);
   const tr = (text: string) => translateText(text, L);
@@ -113,8 +116,8 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
       <button
         type="button"
         onClick={() => setIsOpen(!isOpen)}
-        className={`relative bg-white/5 p-3 min-w-[40px] min-h-[40px] rounded-xl border border-white/10 transition-all text-white flex items-center justify-center ${
-          isOpen ? 'bg-[#FEBA4F] text-[#0A1128] border-transparent' : 'hover:bg-white/10 hover:text-[#FEBA4F]'
+        className={`relative p-3 min-w-[40px] min-h-[40px] rounded-xl transition-all flex items-center justify-center ${compact ? '' : 'bg-white/5 border border-white/10 '}${
+          isOpen ? 'bg-[#FEBA4F] text-[#0A1128] border-transparent' : 'text-white hover:bg-white/10 hover:text-[#FEBA4F]'
         }`}
         title={tr('Obvestila')}
       >

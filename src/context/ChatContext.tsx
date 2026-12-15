@@ -58,7 +58,28 @@ export interface Conversation {
   lastMessageTime?: string;
   isLocked?: boolean;
   unread_counts?: Record<string, number>;
+  // Deutscher Kommentar: Support-Gespraech mit der Plattform (z. B. Rueckfrage zu einer Reklamation)
+  isSupport?: boolean;
 }
+
+// Deutscher Kommentar: Die Plattform als Gespraechspartner (Name und Logo statt Nutzerprofil)
+export const PLATFORM_CHAT_USER: OtherUser = {
+  id: 'platform',
+  first_name: 'Dražbenik.si',
+  last_name: '',
+  username: 'Dražbenik.si',
+  profile_picture_url: '/brand/logo.png',
+  profilePicture: '/brand/logo.png',
+  user_type: 'platform'
+};
+
+// Deutscher Kommentar: Passt ein Auswahlschluessel (Auktions-ID oder Gespraechs-ID) zu diesem Gespraech? Support-Gespraeche nur ueber ihre eigene ID
+export const convMatchesKey = (c: { id: string; auction?: { id?: string }; isSupport?: boolean }, key: string | null | undefined): boolean => {
+  if (!key) return false;
+  if (c.isSupport) return c.id === key;
+  if (key.startsWith('support_')) return false;
+  return c.auction?.id === key || c.id === key || c.id === `conv_${key}` || `conv_${c.auction?.id}` === key;
+};
 
 interface ChatContextType {
   conversations: Conversation[];
@@ -232,7 +253,8 @@ export const ChatProvider: React.FC<{
         for (const fc of firestoreConvs) {
           const convId = fc.id;
           const auctionId = fc.auction_id;
-          const otherUserId = fc.participant_one === effectiveUserId ? fc.participant_two : fc.participant_one;
+          const isSupport = fc.kind === 'support';
+          const otherUserId = isSupport ? 'platform' : (fc.participant_one === effectiveUserId ? fc.participant_two : fc.participant_one);
 
           if (convMap.has(convId)) {
             const existing = convMap.get(convId)!;
@@ -282,9 +304,9 @@ export const ChatProvider: React.FC<{
               (auction as any).selected_delivery === "shipping" ||
               (auction as any).delivery_option === "shipping_only";
 
-            if (isPostalOnly) continue;
+            if (isPostalOnly && !isSupport) continue;
 
-            const otherUserData = await fetchUserInfo(otherUserId);
+            const otherUserData = isSupport ? PLATFORM_CHAT_USER : await fetchUserInfo(otherUserId);
             const isPaid = auction.payment_status === "paid" || (auction as any).post_auction_status === "paid";
 
             convMap.set(convId, {
@@ -294,8 +316,9 @@ export const ChatProvider: React.FC<{
               user: otherUserData,
               lastMessage: fc.last_message,
               lastMessageTime: fc.last_message_at?.toDate ? fc.last_message_at.toDate().toISOString() : fc.last_message_at,
-              isLocked: !isPaid,
-              unread_counts: fc.unread_counts || {}
+              isLocked: isSupport ? false : !isPaid,
+              unread_counts: fc.unread_counts || {},
+              isSupport
             });
           }
         }
@@ -336,13 +359,18 @@ export const ChatProvider: React.FC<{
       return;
     }
 
+    // Deutscher Kommentar: Support-Gespraeche werden direkt ueber ihre ID geoeffnet
+    if (activeChat.startsWith("support_")) {
+      setActiveConversationId(activeChat);
+      return;
+    }
     const convId = activeChat.startsWith("conv_") ? activeChat : `conv_${activeChat}`;
     const rawAuctionId = activeChat.replace("conv_", "");
 
     setActiveConversationId(convId);
 
     // If conversation not in state, try to find the auction and add it
-    const existing = conversations.find(c => c.id === convId || c.auction.id === rawAuctionId);
+    const existing = conversations.find(c => !c.isSupport && (c.id === convId || c.auction.id === rawAuctionId));
     if (!existing) {
       const matchAuction = auctions.find(a => a.id === rawAuctionId);
       if (matchAuction && effectiveUserId) {
@@ -495,10 +523,7 @@ export const ChatProvider: React.FC<{
 
     conversations.forEach((c) => {
       // Wenn diese Konversation gerade geoeffnet und sichtbar ist, nicht als ungelesen zaehlen
-      const isCurrentlyActive = (
-        (activeConversationId && (c.id === activeConversationId || `conv_${c.auction?.id}` === activeConversationId)) ||
-        (activeChat && (c.auction?.id === activeChat || c.id === activeChat || `conv_${c.auction?.id}` === activeChat))
-      );
+      const isCurrentlyActive = convMatchesKey(c, activeConversationId) || convMatchesKey(c, activeChat);
 
       if (isCurrentlyActive && isDocVisible) {
         return;
@@ -521,7 +546,7 @@ export const ChatProvider: React.FC<{
     if (!activeConversationId || !effectiveUserId) return;
 
     // Find current conversation
-    const currentConv = conversations.find(c => c.id === activeConversationId || c.auction.id === activeChat || `conv_${c.auction.id}` === activeConversationId);
+    const currentConv = conversations.find(c => c.id === activeConversationId) || conversations.find(c => convMatchesKey(c, activeChat));
     if (!currentConv) {
       toast.error("Pogovora ni mogoče najti.");
       return;
@@ -531,7 +556,7 @@ export const ChatProvider: React.FC<{
     const isPaid = currentConv.auction.payment_status === "paid" ||
       (currentConv.auction as any).post_auction_status === "paid";
 
-    if (!isPaid) {
+    if (!isPaid && !currentConv.isSupport) {
       toast.error("Klepet je mogoč, ko je plačilo uspešno izvedeno.");
       return;
     }
@@ -562,6 +587,7 @@ export const ChatProvider: React.FC<{
         headers: await getAuthHeaders(),
         body: JSON.stringify({
           auction_id: currentConv.auction.id,
+          ...(currentConv.isSupport ? { conversation_id: currentConv.id } : {}),
           content: rawContent || undefined,
           image_url: imageUrl || undefined
         })

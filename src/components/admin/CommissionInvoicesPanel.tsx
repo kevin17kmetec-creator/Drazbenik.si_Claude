@@ -99,7 +99,7 @@ export const CommissionInvoicesPanel: React.FC = () => {
     setBusyId(no);
     try {
       const headers = await getAuthHeaders();
-      const res = await fetch(`/api/admin/accounting/file?invoice_no=${encodeURIComponent(no)}`, { headers });
+      const res = await fetch(`/api/admin/accounting/commission-file?invoice_no=${encodeURIComponent(no)}`, { headers });
       if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'Napaka pri prenosu PDF.');
       saveBlob(await res.blob(), `racun_${no}.pdf`);
     } catch (e: any) {

@@ -4,7 +4,7 @@
 export const TRACKING_REQUIRED_ABOVE_EUR = 20;
 
 // Fruehester Zeitpunkt (in Tagen nach "versendet"), ab dem der Kaeufer "nicht angekommen" melden darf
-export const NOT_RECEIVED_MIN_DAYS_DOMESTIC = 4;
+export const NOT_RECEIVED_MIN_DAYS_DOMESTIC = 5;
 export const NOT_RECEIVED_MIN_DAYS_CROSS_BORDER = 8;
 
 // Frist (Stunden), in der der Verkaeufer bei "nicht angekommen" einen Nachweis liefern muss
@@ -75,4 +75,18 @@ export function getShippingPriceLabel(item: any): string | null {
   if (!Number.isFinite(n)) return null;
   if (n === 0) return 'Brezplačna poštnina';
   return `+ Poštnina €${n.toLocaleString('sl-SI', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+// Deutscher Kommentar: Kurze, eindeutige Angabe der Uebergabeart fuer Auktionskarten (beides / nur Versand / nur Abholung)
+export function getDeliveryCardLabel(item: any): { kind: 'both' | 'shipping' | 'pickup'; text: string } | null {
+  const opt = item?.delivery_option || (item?.delivery_method === 'pickup' ? 'pickup_only' : item?.delivery_method === 'post' ? 'shipping_only' : null);
+  if (!opt) return null;
+  if (opt === 'pickup_only') return { kind: 'pickup', text: 'Samo osebni prevzem' };
+  const cost = item?.shipping_cost;
+  const n = cost === undefined || cost === null || cost === '' ? NaN : Number(cost);
+  const price = Number.isFinite(n)
+    ? (n === 0 ? 'brezplačna poštnina' : `poštnina €${n.toLocaleString('sl-SI', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`)
+    : (item?.shipping_fee_type === 'calculated' ? 'poštnina po tarifi' : '');
+  if (opt === 'shipping_only') return { kind: 'shipping', text: `Samo pošiljanje${price ? ` (${price})` : ''}` };
+  return { kind: 'both', text: `Osebni prevzem ali pošta${price ? ` (${price})` : ''}` };
 }

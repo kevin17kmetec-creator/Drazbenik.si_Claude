@@ -14,8 +14,24 @@ export const CreatePackageForm: React.FC<any> = ({ initialData,  onBack, t, lang
   const [items, setItems] = useState<any[]>([]);
   const [isAddingItem, setIsAddingItem] = useState(false);
   const [editingItemIndex, setEditingItemIndex] = useState<number | null>(null);
+  // Deutscher Kommentar: Stabile Vorgaben fuer das Artikelformular - ein neues Objekt bei jedem Render setzte Zustellart, Versandkosten und Kategorie des 2. und weiterer Artikel immer wieder auf die Werte des 1. Artikels zurueck
+  const itemFormInitialData = React.useMemo(() => (
+    editingItemIndex !== null ? items[editingItemIndex] : (items.length > 0 ? {
+      category: items[0].category,
+      condition: items[0].condition,
+      region: items[0].region,
+      location: items[0].location,
+      delivery_option: items[0].delivery_option,
+      shipping_fee_type: items[0].shipping_fee_type,
+      shipping_cost: items[0].shipping_cost
+    } : undefined)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  ), [editingItemIndex, isAddingItem]);
   const [isPreviewMode, setIsPreviewMode] = useState(false);
   const [isLoadingDraft, setIsLoadingDraft] = useState(true);
+
+  // Deutscher Kommentar: Modus "Paket bearbeiten und erneut veroeffentlichen" - die nicht verkauften Artikel werden in das Formular geladen
+  const isRepublish = initialData?.type === 'package' && Array.isArray(initialData?.items) && initialData.items.length > 0;
 
   const [isPublishing, setIsPublishing] = useState(false);
   const [draftCreatedAt, setDraftCreatedAt] = useState<number | null>(null);
@@ -46,6 +62,7 @@ export const CreatePackageForm: React.FC<any> = ({ initialData,  onBack, t, lang
     itemList: any[],
     createdVal?: number | null
   ) => {
+    if (isRepublish) return; // Deutscher Kommentar: Bearbeitung eines bestehenden Pakets ueberschreibt nie den eigenen Entwurf
     const userId = userData?.id || auth?.currentUser?.uid || 'guest';
     const now = Date.now();
     const cTime = createdVal || draftCreatedAt || now;
@@ -81,8 +98,54 @@ export const CreatePackageForm: React.FC<any> = ({ initialData,  onBack, t, lang
     }
   };
 
+  // Deutscher Kommentar: Nicht verkaufte Artikel in die Form des Formulars uebertragen; Endzeiten werden gemeinsam in die Zukunft verschoben (Abstaende bleiben erhalten)
+  useEffect(() => {
+    if (!isRepublish) return;
+    const src: any[] = initialData.items;
+    const txt = (v: any) => (v && typeof v === 'object' ? (v.SLO || v.EN || v.DE || '') : (v || ''));
+    const endOf = (it: any) => new Date(it.end_time || it.endTime).getTime();
+    const startOf = (it: any) => new Date(it.created_at || it.createdAt || 0).getTime();
+    const validEnds = src.map(endOf).filter((n) => Number.isFinite(n));
+    const firstEnd = validEnds.length ? Math.min(...validEnds) : Date.now();
+    const starts = src.map(startOf).filter((n) => Number.isFinite(n) && n > 0);
+    let duration = starts.length ? firstEnd - Math.min(...starts) : 0;
+    if (!Number.isFinite(duration) || duration < 60 * 60 * 1000) duration = 7 * 24 * 60 * 60 * 1000;
+    const delta = Date.now() + duration - firstEnd;
+    const mapped = src
+      .slice()
+      .sort((a, b) => endOf(a) - endOf(b))
+      .map((it, i) => {
+        const e = endOf(it);
+        const newEnd = new Date((Number.isFinite(e) ? e : firstEnd + i * 5 * 60 * 1000) + delta).toISOString();
+        return {
+          id: it.id,
+          title: { SLO: txt(it.title) },
+          description: txt(it.description),
+          startingPrice: String(it.starting_price ?? it.startingPrice ?? it.start_price ?? it.currentBid ?? it.current_price ?? 1),
+          category: it.category,
+          region: it.region,
+          condition: txt(it.condition) || 'Rabljeno',
+          location: it.location && typeof it.location === 'object' ? it.location : { SLO: txt(it.location), EN: txt(it.location), DE: txt(it.location) },
+          endTime: newEnd,
+          images: Array.isArray(it.images) ? it.images : [],
+          delivery_option: it.delivery_option || 'both',
+          shipping_fee_type: 'fixed',
+          shipping_cost: it.shipping_cost ?? null,
+          specifications: it.specifications || {},
+          is_published: false
+        };
+      });
+    setItems(mapped);
+    setPackageTitle(txt(src[0]?.package_title) || '');
+    const pid = src[0]?.package_id || src[0]?.packageId;
+    if (pid) setPackageId(pid);
+    setDraftCreatedAt(null);
+    setIsLoadingDraft(false);
+  }, [isRepublish]);
+
   // Load draft immediately from localStorage and sync from Firestore
   useEffect(() => {
+    if (isRepublish) return; // Deutscher Kommentar: Im Bearbeitungsmodus keinen gespeicherten Entwurf laden
     const userId = userData?.id || auth?.currentUser?.uid || 'guest';
     
     // 1. Synchronously read from localStorage
@@ -292,6 +355,7 @@ export const CreatePackageForm: React.FC<any> = ({ initialData,  onBack, t, lang
     setIsPublishing(true);
     try {
       await onPublishPackage({ title: packageTitle, items, packageId });
+      if (isRepublish) return; // Deutscher Kommentar: Eigener Entwurf bleibt unberuehrt
       const userId = userData?.id || auth?.currentUser?.uid || 'guest';
       localStorage.removeItem(`drazbe_package_draft_${userId}`);
       localStorage.removeItem('drazbe_package_draft_latest');
@@ -344,15 +408,7 @@ export const CreatePackageForm: React.FC<any> = ({ initialData,  onBack, t, lang
           userData={userData}
           auctions={auctions}
           onNavigateToSettings={onNavigateToSettings}
-          initialData={editingItemIndex !== null ? items[editingItemIndex] : (items.length > 0 ? {
-              category: items[0].category,
-              condition: items[0].condition,
-              region: items[0].region,
-              location: items[0].location,
-              delivery_option: items[0].delivery_option,
-              shipping_fee_type: items[0].shipping_fee_type,
-              shipping_cost: items[0].shipping_cost
-          } : undefined)}
+          initialData={itemFormInitialData}
         />
       </div>
     );
@@ -373,10 +429,10 @@ export const CreatePackageForm: React.FC<any> = ({ initialData,  onBack, t, lang
         <div>
           <h1 className="text-3xl font-black flex items-center gap-3 text-[#0A1128]">
             <Layers className="text-[#FEBA4F]" size={32} />
-            Ustvari zbirko dražb
+            {isRepublish ? "Uredi in ponovno objavi zbirko" : "Ustvari zbirko dražb"}
           </h1>
-          <p className="text-slate-500 font-medium mt-1">Združite več tematskih dražb v enotno zbirko.</p>
-          {draftCreatedAt && (
+          <p className="text-slate-500 font-medium mt-1">{isRepublish ? "Neprodani predmeti so že naloženi. Vsakega lahko uredite, nato zbirko objavite." : "Združite več tematskih dražb v enotno zbirko."}</p>
+          {draftCreatedAt && !isRepublish && (
             <div className="flex items-center gap-3 mt-2">
               <p className="text-sm font-bold text-red-500 bg-red-50 inline-block px-3 py-1 rounded-full border border-red-100">{timeLeftStr}</p>
               <button onClick={handleClearDraft} className="text-xs font-bold text-slate-400 hover:text-red-500 underline transition-colors">
@@ -429,7 +485,7 @@ export const CreatePackageForm: React.FC<any> = ({ initialData,  onBack, t, lang
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           {items.map((item, idx) => (
             <div key={idx} className={"bg-white text-[#0A1128] rounded-3xl md:rounded-[2rem] p-3 md:p-5 flex gap-3 md:gap-5 shadow-lg border-2 transition-all " + (item.is_published ? "border-green-400" : "border-slate-200 hover:border-[#FEBA4F]")}>
-               <img src={item.images[0]} className="w-20 h-20 md:w-24 md:h-24 shrink-0 object-cover rounded-2xl border border-slate-200" alt="Item" />
+               <img src={(() => { const im = item.images?.[0] || ''; return !im || /^(https?:|blob:|data:)/.test(im) ? im : `https://storage.googleapis.com/auction-images/${im}`; })()} className="w-20 h-20 md:w-24 md:h-24 shrink-0 object-cover rounded-2xl border border-slate-200" alt="Item" />
                <div className="flex-1 min-w-0 flex flex-col justify-center">
                  <h3 className="font-black text-base line-clamp-1">{item.title.SLO}</h3>
                  <p className="text-[#0A1128] font-black text-lg mt-1">€{Number(item.startingPrice || 1).toLocaleString('sl-SI')}</p>
@@ -437,7 +493,7 @@ export const CreatePackageForm: React.FC<any> = ({ initialData,  onBack, t, lang
                      {item.is_published ? (
                          <span className="bg-green-100 text-green-700 text-[10px] font-black uppercase tracking-widest px-2 py-1 rounded-md flex items-center gap-1"><CheckCircle size={12}/> V živo</span>
                      ) : (
-                         <span className="bg-slate-100 text-slate-500 text-[10px] font-black uppercase tracking-widest px-2 py-1 rounded-md">Osnutek</span>
+                         <span className="bg-slate-100 text-slate-500 text-[10px] font-black uppercase tracking-widest px-2 py-1 rounded-md">{isRepublish && item.id ? "Neprodano" : "Osnutek"}</span>
                      )}
                  </div>
                </div>
@@ -465,7 +521,7 @@ export const CreatePackageForm: React.FC<any> = ({ initialData,  onBack, t, lang
         >
           {isPublishing ? (
             <div className="w-5 h-5 border-2 border-[#0A1128] border-t-transparent rounded-full animate-spin"></div>
-          ) : items.some(i => !i.is_published) ? "Objavi zbirko (" + items.filter(i => !i.is_published).length + " novih)" : "Shrani zbirko"}
+          ) : items.some(i => !i.is_published) ? (isRepublish ? "Objavi zbirko (" + items.filter(i => !i.is_published).length + ")" : "Objavi zbirko (" + items.filter(i => !i.is_published).length + " novih)") : "Shrani zbirko"}
         </button>
       </div>
     </div>

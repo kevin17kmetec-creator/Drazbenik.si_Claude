@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { X, Clock, Lock, CreditCard as CardIcon, ShieldCheck, AlertCircle, Tag } from 'lucide-react';
+import { X, Clock, Lock, CreditCard as CardIcon, ShieldCheck, AlertCircle, Tag, MapPin, Truck } from 'lucide-react';
 import { getAuthHeaders } from '../../lib/authFetch';
 import { createCheckoutSessionAction, confirmCheckoutSessionAction } from '@/src/actions/index';
 import { auth } from "../../lib/firebase";
@@ -33,6 +33,9 @@ export const CheckoutModal: React.FC<{
   const [promoChecking, setPromoChecking] = useState(false);
   const [promoError, setPromoError] = useState<string | null>(null);
   const [promoApplied, setPromoApplied] = useState<{ code: string; discountCents: number; totalCents: number } | null>(null);
+  // Deutscher Kommentar: Uebergabeart und Versandkosten (Server berechnet verbindlich; Versand geht vollstaendig an den Verkaeufer)
+  const [delivery, setDelivery] = useState<{ option: string | null; method: 'pickup' | 'post' | null; shippingCostCents: number; shippingCents: number; grandTotalCents: number } | null>(null);
+  const [deliveryLoading, setDeliveryLoading] = useState(false);
   const pollTimerRef = useRef<any>(null);
   const popupRef = useRef<Window | null>(null);
 
@@ -76,6 +79,7 @@ export const CheckoutModal: React.FC<{
       setPromoInput('');
       setPromoError(null);
       setPromoApplied(null);
+      setDelivery(null);
     } else {
       resetModalState();
     }
@@ -84,8 +88,46 @@ export const CheckoutModal: React.FC<{
   const isSub = metadata?.type === 'subscription';
   const isAuction = !isSub;
   const promoAuctionId: string | undefined = metadata?.auction_id || metadata?.auctionId;
-  // Deutscher Kommentar: Angezeigter Betrag beruecksichtigt den vom Server berechneten Rabatt
-  const displayAmount = promoApplied ? promoApplied.totalCents / 100 : amount;
+  // Deutscher Kommentar: Angezeigter Betrag = Serverberechnung inkl. Versand und Rabatt; bis zur Antwort der uebergebene Betrag
+  const displayAmount = delivery ? delivery.grandTotalCents / 100 : (promoApplied ? promoApplied.totalCents / 100 : amount);
+
+  // Deutscher Kommentar: Laedt Betrag, Uebergabeart und Versandkosten vom Server (optional mit neuer Wahl bzw. Aktionscode)
+  const loadDelivery = async (method?: 'pickup' | 'post' | null, code?: string | null) => {
+    if (!promoAuctionId) return;
+    setDeliveryLoading(true);
+    try {
+      const resp = await fetch('/api/fees/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(await getAuthHeaders()) },
+        body: JSON.stringify({ auction_id: promoAuctionId, ...(method ? { delivery_method: method } : {}), ...(code ? { promo_code: code } : {}) })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && typeof data.grandTotalCents === 'number') {
+        setDelivery({
+          option: data.deliveryOption || null,
+          method: data.deliveryMethod || null,
+          shippingCostCents: data.shippingCostCents || 0,
+          shippingCents: data.shippingCents || 0,
+          grandTotalCents: data.grandTotalCents
+        });
+      }
+    } catch (e) {
+      // Deutscher Kommentar: Ohne Vorschau bleibt der uebergebene Betrag stehen; der Server prueft beim Bezahlen ohnehin
+    } finally {
+      setDeliveryLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (isOpen && isAuction && promoAuctionId) loadDelivery();
+  }, [isOpen, promoAuctionId]);
+
+  const chooseDelivery = (method: 'pickup' | 'post') => {
+    if (isLoading || isWaitingForPopup) return;
+    setDelivery((prev) => prev ? { ...prev, method } : prev);
+    loadDelivery(method, promoApplied?.code || null);
+  };
+  const needsDeliveryChoice = !!delivery && delivery.option === 'both' && !delivery.method;
 
   const applyPromo = async () => {
     const code = promoInput.trim();
@@ -96,7 +138,7 @@ export const CheckoutModal: React.FC<{
       const resp = await fetch('/api/fees/preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(await getAuthHeaders()) },
-        body: JSON.stringify({ auction_id: promoAuctionId, promo_code: code })
+        body: JSON.stringify({ auction_id: promoAuctionId, promo_code: code, ...(delivery?.method ? { delivery_method: delivery.method } : {}) })
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) throw new Error(data.error || 'Kode ni bilo mogoče preveriti.');
@@ -105,6 +147,7 @@ export const CheckoutModal: React.FC<{
         setPromoError(data.promoError);
       } else if (data.promoCode) {
         setPromoApplied({ code: data.promoCode, discountCents: data.promoDiscountCents || 0, totalCents: data.totalCents });
+        if (typeof data.grandTotalCents === 'number') setDelivery((prev) => prev ? { ...prev, shippingCents: data.shippingCents || 0, grandTotalCents: data.grandTotalCents } : prev);
       }
     } catch (e: any) {
       setPromoError(e?.message || 'Kode ni bilo mogoče preveriti.');
@@ -140,7 +183,6 @@ export const CheckoutModal: React.FC<{
           closePopup();
           setIsLoading(false);
           setIsWaitingForPopup(false);
-          toast.success("Plačilo je uspešno izvedeno. Račun prejmete po e-pošti.");
           onSuccess();
           onClose();
         } else if (status === 'cancel') {
@@ -180,7 +222,6 @@ export const CheckoutModal: React.FC<{
             closePopup();
             setIsWaitingForPopup(false);
             setIsLoading(false);
-            toast.success("Plačilo je uspešno izvedeno. Račun prejmete po e-pošti.");
             onSuccess();
             onClose();
             return;
@@ -214,7 +255,6 @@ export const CheckoutModal: React.FC<{
           closePopup();
           setIsWaitingForPopup(false);
           setIsLoading(false);
-          toast.success("Plačilo je uspešno izvedeno. Račun prejmete po e-pošti.");
           onSuccess();
           onClose();
           return;
@@ -241,6 +281,10 @@ export const CheckoutModal: React.FC<{
 
   const handlePay = async () => {
     setErrorMessage(null);
+    if (needsDeliveryChoice) {
+      setErrorMessage("Najprej izberite način predaje: osebni prevzem ali pošiljanje po pošti.");
+      return;
+    }
     setIsLoading(true);
 
     // Deutscher Kommentar: Synchrones Oeffnen des Popups vor jedem await zur Vermeidung von Popup-Blockern
@@ -264,6 +308,7 @@ export const CheckoutModal: React.FC<{
         ...(metadata || {}),
         payment_method: paymentMethod,
         ...(isAuction && promoApplied ? { promo_code: promoApplied.code } : {}),
+        ...(isAuction && delivery?.method ? { delivery_method: delivery.method } : {}),
         ...(determinedPlan ? { 
           planId: determinedPlan, 
           package_id: String(determinedPlan).toUpperCase(), 
@@ -345,6 +390,39 @@ export const CheckoutModal: React.FC<{
               <p className="mt-1 text-xs font-bold text-emerald-600">Koda {promoApplied.code}: popust na provizijo €{(promoApplied.discountCents / 100).toLocaleString('sl-SI', { minimumFractionDigits: 2 })} (z DDV nekoliko več)</p>
             )}
           </div>
+
+          {isAuction && delivery && delivery.option && (
+            <div className="mb-4 sm:mb-6">
+              {delivery.option === 'both' ? (
+                <>
+                  <p className="text-[11px] font-black uppercase tracking-widest text-slate-500 mb-2">Način predaje</p>
+                  <div className="grid grid-cols-2 gap-2">
+                    {([['pickup', 'Osebni prevzem', 'brez poštnine'], ['post', 'Pošiljanje po pošti', delivery.shippingCostCents > 0 ? `+ €${(delivery.shippingCostCents / 100).toLocaleString('sl-SI', { minimumFractionDigits: 2 })}` : 'brez doplačila']] as const).map(([val, label, sub]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        disabled={isLoading || isWaitingForPopup || deliveryLoading}
+                        onClick={() => chooseDelivery(val)}
+                        className={`flex flex-col items-center gap-1 p-3 rounded-2xl border-2 text-center transition-all disabled:opacity-60 ${delivery.method === val ? 'border-[#FEBA4F] bg-[#FEBA4F]/10' : 'border-slate-200 bg-white hover:border-slate-300'}`}
+                      >
+                        {val === 'pickup' ? <MapPin size={18} className="text-[#0A1128]" /> : <Truck size={18} className="text-[#0A1128]" />}
+                        <span className="text-xs font-black text-[#0A1128]">{label}</span>
+                        <span className="text-[11px] font-bold text-slate-500">{sub}</span>
+                      </button>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <p className="text-xs font-bold text-slate-600 flex items-center gap-2">
+                  {delivery.option === 'pickup_only' ? <MapPin size={14} className="text-[#FEBA4F]" /> : <Truck size={14} className="text-[#FEBA4F]" />}
+                  {delivery.option === 'pickup_only' ? 'Predaja: samo osebni prevzem.' : 'Predaja: pošiljanje po pošti.'}
+                </p>
+              )}
+              {delivery.shippingCents > 0 && (
+                <p className="mt-2 text-[11px] font-bold text-slate-500">V znesku je poštnina €{(delivery.shippingCents / 100).toLocaleString('sl-SI', { minimumFractionDigits: 2 })}. Poštnina pripada prodajalcu, provizija se od nje ne obračuna.</p>
+              )}
+            </div>
+          )}
 
           {isAuction && promoAuctionId && !isWaitingForPopup && (
             <div className="mb-4 sm:mb-6">

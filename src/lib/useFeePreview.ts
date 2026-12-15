@@ -12,6 +12,12 @@ export interface FeePreviewData {
   totalCents: number;
   tier: 'FREE' | 'BASIC' | 'PRO';
   feeIsMinimum: boolean;
+  // Deutscher Kommentar: Nur bei Vorschau fuer eine konkrete Auktion vorhanden
+  deliveryOption?: string | null;
+  deliveryMethod?: 'pickup' | 'post' | null;
+  shippingCostCents?: number;
+  shippingCents?: number;
+  grandTotalCents?: number;
 }
 
 export function useFeePreview(params: { amount?: number; auctionId?: string; enabled?: boolean }) {

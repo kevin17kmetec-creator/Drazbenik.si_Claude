@@ -162,4 +162,4 @@ export enum Region {
   ObalnoKraska = 'Obalno-kraška'
 }
 
-export type ViewState = 'grid' | 'detail' | 'login' | 'sellerProfile' | 'createAuction' | 'settings' | 'verification' | 'winnings' | 'lastChance' | 'subscriptions' | 'watchlist' | 'myBids' | 'mySold' | 'messages' | 'myUnsold' | 'myArchive' | 'package' | 'payoutSetup' | 'acceptTerms' | 'adminAccounting';
+export type ViewState = 'grid' | 'detail' | 'login' | 'sellerProfile' | 'createAuction' | 'settings' | 'verification' | 'winnings' | 'lastChance' | 'subscriptions' | 'watchlist' | 'myBids' | 'mySold' | 'messages' | 'myUnsold' | 'myArchive' | 'package' | 'payoutSetup' | 'acceptTerms' | 'adminAccounting' | 'howItWorks';

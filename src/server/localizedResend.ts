@@ -1,6 +1,7 @@
 import { Resend as BaseResend } from 'resend';
 import { adminDb } from '../lib/firebase-admin';
 import { translateText, normalizeLang } from '../lib/translateUi';
+import { wrapInBrandShell } from './emailShell';
 
 // Deutscher Kommentar: Resend-Client, der Betreff und HTML-Texte jeder E-Mail in der Hauptsprache des Empfaengers versendet
 
@@ -75,7 +76,16 @@ export class Resend extends BaseResend {
     const emails: any = (this as any).emails;
     if (emails && typeof emails.send === 'function') {
       const orig = emails.send.bind(emails);
-      emails.send = async (payload: any, options?: any) => orig(await localizePayload(payload), options);
+      emails.send = async (payload: any, options?: any) => {
+        // Deutscher Kommentar: Einfache HTML-Mails erhalten vor dem Versand den einheitlichen Rahmen der Plattform
+        let branded = payload;
+        try {
+          if (payload && typeof payload.html === 'string') branded = { ...payload, html: wrapInBrandShell(payload.html, payload.subject) };
+        } catch (e) {
+          branded = payload;
+        }
+        return orig(await localizePayload(branded), options);
+      };
     }
   }
 }

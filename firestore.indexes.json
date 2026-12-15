@@ -47,6 +47,30 @@
         { "fieldPath": "status", "order": "ASCENDING" },
         { "fieldPath": "auto_complete_at", "order": "ASCENDING" }
       ]
+    },
+    {
+      "collectionGroup": "transactions",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "seller_id", "order": "ASCENDING" },
+        { "fieldPath": "held_since", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "transactions",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "payout_status", "order": "ASCENDING" },
+        { "fieldPath": "payout_pending_at", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "users",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "subscription_active", "order": "ASCENDING" },
+        { "fieldPath": "subscription_paid_at", "order": "ASCENDING" }
+      ]
     }
   ],
   "fieldOverrides": []

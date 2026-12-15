@@ -34,10 +34,13 @@ export interface AuctionEmailProps {
   formattedAmount?: string;
   carrierName?: string;
   trackingNumber?: string;
+  // Deutscher Kommentar: Uebergabeart (pickup | post) bestimmt den Text der Verkaeufer-Mail
+  deliveryMethod?: string;
 }
 
 export const AuctionEmailTemplate: React.FC<AuctionEmailProps> = ({
   type = 'outbid',
+  deliveryMethod,
   recipientName = 'Uporabnik',
   auctionTitle = 'Predmet dražbe',
   auctionImageUrl,
@@ -101,7 +104,7 @@ export const AuctionEmailTemplate: React.FC<AuctionEmailProps> = ({
       badgeColor = '#FFFFFF';
       headline = 'Čestitamo, zmagali ste!';
       subheadline = `Uspešno ste zmagali na dražbi za "${auctionTitle}". Za dokončanje nakupa in prevzem prosimo poravnajte račun v roku 48 ur.`;
-      ctaText = 'Pojdi na plačilo';
+      ctaText = 'Odpri dražbo in plačaj';
       ctaUrl = paymentUrl || `${auctionUrl}?tab=winnings`;
       priceLabel = 'Končna zmagovalna cena:';
       highlightNote = 'Rok za plačilo je 48 ur po zaključku dražbe.';
@@ -126,7 +129,7 @@ export const AuctionEmailTemplate: React.FC<AuctionEmailProps> = ({
       badgeBg = '#10B981'; // Green
       badgeColor = '#FFFFFF';
       headline = 'Vaše plačilo je bilo uspešno!';
-      subheadline = `Plačilo za dražbo "${auctionTitle}" je bilo uspešno obdelano. V priponki tega sporočila vam pošiljamo račun za opravljeno storitev ter potrdilo o nakupu (kupoprodajno pogodbo).`;
+      subheadline = `Plačilo za dražbo "${auctionTitle}" je bilo uspešno obdelano. V priponki tega sporočila sta kupoprodajna pogodba in račun za provizijo platforme.`;
       ctaText = 'Status naročila';
       ctaUrl = auctionUrl || 'https://drazbe.eu';
       priceLabel = 'Plačan znesek:';
@@ -139,11 +142,19 @@ export const AuctionEmailTemplate: React.FC<AuctionEmailProps> = ({
       badgeBg = '#10B981';
       badgeColor = '#FFFFFF';
       headline = 'Imate novo plačilo!';
-      subheadline = `Kupec je uspešno plačal za artikel "${auctionTitle}". Predmet morate odposlati ali predati v roku 7 dni. Sredstva so varno shranjena v escrow hrambi do potrditve prejema.`;
-      ctaText = 'Status naročila';
-      ctaUrl = auctionUrl || 'https://drazbe.eu';
-      priceLabel = 'Prejeti znesek:';
-      highlightNote = `Rok za odpremo: ${paymentDeadline || '7 dni'}.${Number(currentPrice) > 20 ? ' Ker je znesek nad 20 €, pošljite predmet s sledenjem (paket ali priporočena pošiljka), še preden ga odnesete na pošto, in shranite potrdilo o oddaji. Sledilno številko vpišete pri označbi pošiljke.' : ' Pošiljka brez sledenja je dovoljena samo do 20 €; tveganje izgube nosite sami. Shranite potrdilo o oddaji.'}`;
+      if (deliveryMethod === 'pickup') {
+        subheadline = `Kupec je uspešno plačal za artikel "${auctionTitle}". Predmet predajte kupcu osebno. Za dogovor o terminu in kraju prevzema uporabite klepet na platformi. Sredstva so varno shranjena in se sprostijo, ko vnesete prevzemno kodo, ki vam jo kupec pokaže po pregledu predmeta (ali ko kupec potrdi prevzem v aplikaciji). V priponki je kupoprodajna pogodba.`;
+        ctaText = 'Status naročila';
+        ctaUrl = auctionUrl || 'https://drazbe.eu';
+        priceLabel = 'Prejeti znesek:';
+        highlightNote = 'Osebni prevzem: kodo (PIN) vnesete v razdelku Prodane dražbe. Pošiljanje po pošti pri tem naročilu ni potrebno.';
+      } else {
+        subheadline = `Kupec je uspešno plačal za artikel "${auctionTitle}". Predmet morate odposlati po pošti v roku 7 dni. Sredstva so varno shranjena do potrditve prejema. V priponki je kupoprodajna pogodba.`;
+        ctaText = 'Status naročila';
+        ctaUrl = auctionUrl || 'https://drazbe.eu';
+        priceLabel = 'Prejeti znesek:';
+        highlightNote = `Rok za odpremo: ${paymentDeadline || '7 dni'}.${Number(currentPrice) > 20 ? ' Ker je znesek nad 20 €, pošljite predmet s sledenjem (paket ali priporočena pošiljka), še preden ga odnesete na pošto, in shranite potrdilo o oddaji. Sledilno številko vpišete pri označbi pošiljke.' : ' Pošiljka brez sledenja je dovoljena samo do 20 €; tveganje izgube nosite sami. Shranite potrdilo o oddaji.'}`;
+      }
       break;
 
     case 'aml_verification_required':
@@ -179,7 +190,7 @@ export const AuctionEmailTemplate: React.FC<AuctionEmailProps> = ({
       badgeColor = '#FFFFFF';
       headline = 'Kupec je prijavil, da pošiljka ni prispela';
       subheadline = `Kupec je za predmet "${auctionTitle}" prijavil, da pošiljka ni prispela. Izplačilo je zadržano. V 48 urah v razdelku Prodane dražbe oddajte dokaz o oddaji pošiljke (potrdilo o oddaji, sledenje). Če dokaza ne oddate, sledi vračilo kupcu (pri pošiljki s sledenjem tudi opomin). Če dokaz oddate, o sporu odloči upravljavec.`;
-      ctaText = 'Odpri naročilo';
+      ctaText = 'Oddaj dokaz o oddaji';
       priceLabel = 'Predmet:';
       highlightNote = 'Hranite potrdilo o oddaji pošiljke.';
       break;
@@ -244,7 +255,7 @@ export const AuctionEmailTemplate: React.FC<AuctionEmailProps> = ({
       badgeColor = '#FFFFFF';
       headline = 'Naročilo preklicano';
       subheadline = `Naročilo je bilo preklicano, ker prodajalec predmeta ni poslal v roku. Znesek vam vrnemo v celoti, vključno s provizijo.`;
-      ctaText = 'Ogled drazbe';
+      ctaText = 'Moje zmage';
       priceLabel = 'Vrnjeni znesek:';
       highlightNote = 'Sredstva bodo vrnjena na vaš plačilni račun.';
       break;
@@ -305,14 +316,42 @@ export const AuctionEmailTemplate: React.FC<AuctionEmailProps> = ({
       badgeColor = '#FFFFFF';
       headline = 'Prodaja preklicana';
       subheadline = `Naročilo za "${auctionTitle}" je bilo preklicano, ker predmeta niste odposlali v predvidenem roku. Zaradi kršitve pogojev uporabe vam je bil dodeljen opomin (strike).`;
-      ctaText = 'Pravila poslovanja';
+      ctaText = 'Prodane dražbe';
       priceLabel = 'Artikel:';
       highlightNote = 'Prosimo, da v prihodnje predmete odpošljete pravočasno.';
       break;
   }
 
-  const fallbackImage = 'https://images.unsplash.com/photo-1523275335684-37898b6baf30?w=800&auto=format&fit=crop&q=60';
-  const displayImage = auctionImageUrl || fallbackImage;
+  // Deutscher Kommentar: Ziel der Schaltflaeche passend zum Inhalt der E-Mail (zentrale Zuordnung fuer alle Absender).
+  // Die Auktions-ID steckt im Link ?drazba=<id>; daraus entstehen die Seiten "Moje zmage", "Prodano", "Neprodano" samt Status- bzw. Nachweis-Fenster.
+  const linkMatch = /^(https?:\/\/[^/?#]+)[\s\S]*?[?&]drazba=([^&#]+)/.exec(auctionUrl || '');
+  const linkBase = linkMatch?.[1] || /^(https?:\/\/[^/?#]+)/.exec(auctionUrl || '')?.[1] || 'https://drazbe.eu';
+  const linkAuctionId = linkMatch?.[2];
+  const withAuction = (path: string, key: string) => (linkAuctionId ? `${linkBase}${path}?${key}=${linkAuctionId}` : `${linkBase}${path}`);
+  const sellerIdMatch = /[?&]prodajalec=([^&#]+)/.exec(paymentUrl || '');
+  const ctaTargets: Partial<Record<EmailType, string>> = {
+    won: auctionUrl,
+    payment_reminder: auctionUrl,
+    payment_success: withAuction('/moje-zmage', 'status'),
+    payment_received_seller: withAuction('/prodano', 'status'),
+    shipping_reminder_seller: `${linkBase}/prodano`,
+    shipping_dispute_seller: withAuction('/prodano', 'dokaz'),
+    item_shipped_buyer: withAuction('/moje-zmage', 'status'),
+    item_delivered_buyer: `${linkBase}/moje-zmage`,
+    item_delivered_seller: withAuction('/prodano', 'status'),
+    review_reminder: `${linkBase}/moje-zmage`,
+    shipping_cancelled_buyer: `${linkBase}/moje-zmage`,
+    review_received_seller: sellerIdMatch ? `${linkBase}/prodajalec?id=${sellerIdMatch[1]}` : `${linkBase}/nastavitve`,
+    seller_decision_needed: `${linkBase}/neprodano`,
+    second_chance_offer: `${linkBase}/moje-zmage`,
+    second_chance_failed_seller: `${linkBase}/neprodano`,
+    shipping_cancelled_seller: `${linkBase}/prodano`
+  };
+  if (ctaTargets[type]) ctaUrl = ctaTargets[type] as string;
+  const footerSettingsUrl = !settingsUrl || /[?&]tab=settings/.test(settingsUrl) ? `${linkBase}/nastavitve` : settingsUrl;
+
+  // Deutscher Kommentar: Nur das echte erste Foto der Auktion zeigen; ohne Foto bleibt der Bildbereich weg (kein Symbolbild)
+  const displayImage = auctionImageUrl || '';
 
   return (
     <Html>
@@ -429,7 +468,7 @@ export const AuctionEmailTemplate: React.FC<AuctionEmailProps> = ({
             </Text>
             <Text style={footerSubText}>
               Nastavitve prejemanja e-poštnih obvestil lahko kadar koli uredite v svojem{' '}
-              <Link href={settingsUrl} target="_blank" style={footerLink}>
+              <Link href={footerSettingsUrl} target="_blank" style={footerLink}>
                 uporabniškem profilu
               </Link>
               .

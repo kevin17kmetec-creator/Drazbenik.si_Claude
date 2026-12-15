@@ -29,10 +29,16 @@ export const VerificationView: React.FC<{ onBack: () => void; t: any; onVerify: 
         email: initialData?.email || '',
         taxNumber: initialData?.tax_number || initialData?.tax_id || initialData?.taxNumber || initialData?.taxId || '',
         regNumber: initialData?.registration_number || initialData?.regNumber || '',
-        companyStreet: initialData?.company_street || initialData?.companyStreet || '',
-        companyCity: initialData?.company_city || initialData?.companyCity || '',
-        companyPostalCode: initialData?.company_postal_code || initialData?.companyPostalCode || '',
-        representative: initialData?.representative || ''
+        companyStreet: initialData?.company_street || initialData?.companyStreet || initialData?.street || '',
+        companyCity: initialData?.company_city || initialData?.companyCity || initialData?.city || '',
+        companyPostalCode: initialData?.company_postal_code || initialData?.companyPostalCode || initialData?.postal_code || initialData?.postalCode || '',
+        representative: initialData?.representative || '',
+        // Deutscher Kommentar: Pflichtangaben der verantwortlichen Person und Umsatzsteuerstatus (sonst bleibt das Profil unvollstaendig)
+        firstName: initialData?.first_name || initialData?.firstName || '',
+        lastName: initialData?.last_name || initialData?.lastName || '',
+        birthYear: String(initialData?.birth_year || initialData?.birthYear || ''),
+        vatStatus: (initialData?.vat_status || initialData?.vatStatus || 'exempt_small') as string,
+        vatId: initialData?.vat_id || initialData?.vatId || ''
     });
 
     useEffect(() => {
@@ -64,7 +70,12 @@ export const VerificationView: React.FC<{ onBack: () => void; t: any; onVerify: 
                 companyStreet: prev.companyStreet || initialData.company_street || initialData.companyStreet || '',
                 companyCity: prev.companyCity || initialData.company_city || initialData.companyCity || '',
                 companyPostalCode: prev.companyPostalCode || initialData.company_postal_code || initialData.companyPostalCode || '',
-                representative: prev.representative || initialData.representative || ''
+                representative: prev.representative || initialData.representative || '',
+                firstName: prev.firstName || initialData.first_name || initialData.firstName || '',
+                lastName: prev.lastName || initialData.last_name || initialData.lastName || '',
+                birthYear: prev.birthYear || String(initialData.birth_year || initialData.birthYear || ''),
+                vatStatus: prev.vatStatus || initialData.vat_status || initialData.vatStatus || 'exempt_small',
+                vatId: prev.vatId || initialData.vat_id || initialData.vatId || ''
             }));
         }
     }, [initialData]);
@@ -100,15 +111,27 @@ export const VerificationView: React.FC<{ onBack: () => void; t: any; onVerify: 
             return;
         }
 
-        if (type === 'individual') {
+        {
             const by = parseInt((data as any).birthYear, 10);
             const cy = new Date().getFullYear();
             if (!Number.isInteger(by) || by < cy - 110 || by > cy) {
                 fail("Vnesite veljavno letnico rojstva (štiri števke).");
                 return;
             }
+            // Deutscher Kommentar: Unternehmen/Selbststaendige muessen volljaehrig sein, Privatpersonen mindestens 16
+            if (type === 'business' && cy - by < 18) {
+                fail("Podjetje ali samostojni podjetnik mora biti polnoleten (vsaj 18 let).");
+                return;
+            }
             if (cy - by < 16) {
                 fail("Za sodelovanje na dražbah morate biti stari vsaj 16 let.");
+                return;
+            }
+        }
+        if (type === 'business') {
+            const b = data as any;
+            if (b.vatStatus === 'payer' && !/^[A-Za-z]{2}\d+$/.test(String(b.vatId || '').trim())) {
+                fail("ID za DDV mora vsebovati oznako države in številke (npr. SI12345678).");
                 return;
             }
         }
@@ -196,12 +219,24 @@ export const VerificationView: React.FC<{ onBack: () => void; t: any; onVerify: 
                             ) : (
                                 <>
                                     <div className="space-y-3 md:col-span-2"><label className="block text-[10px] font-black uppercase text-slate-400 ml-2">{t('companyName')}</label><input type="text" required value={businessData.companyName} onChange={e => setBusinessData({...businessData, companyName: e.target.value})} className="w-full bg-slate-50 border border-slate-100 rounded-2xl py-4 px-6 font-bold" /></div>
+                                    <div className="space-y-3"><label className="block text-[10px] font-black uppercase text-slate-400 ml-2">{t('firstName')} (odgovorna oseba)</label><input type="text" required value={businessData.firstName} onChange={e => setBusinessData({...businessData, firstName: e.target.value})} className="w-full bg-slate-50 border border-slate-100 rounded-2xl py-4 px-6 font-bold" /></div>
+                                    <div className="space-y-3"><label className="block text-[10px] font-black uppercase text-slate-400 ml-2">{t('lastName')} (odgovorna oseba)</label><input type="text" required value={businessData.lastName} onChange={e => setBusinessData({...businessData, lastName: e.target.value})} className="w-full bg-slate-50 border border-slate-100 rounded-2xl py-4 px-6 font-bold" /></div>
+                                    <div className="space-y-3 md:col-span-2"><label className="block text-[10px] font-black uppercase text-slate-400 ml-2">Letnica rojstva odgovorne osebe (min. 18 let, po vnosu je ni mogoče spremeniti)</label><input type="text" inputMode="numeric" maxLength={4} required disabled={Boolean(initialData?.birth_year)} placeholder="npr. 1985" value={businessData.birthYear} onChange={e => setBusinessData({...businessData, birthYear: e.target.value.replace(/\D/g, '')})} className="w-full bg-slate-50 border border-slate-100 rounded-2xl py-4 px-6 font-bold disabled:opacity-60" /></div>
                                     <div className="space-y-3 md:col-span-2"><label className="block text-[10px] font-black uppercase text-slate-400 ml-2">E-poštni naslov podjetja</label><input type="email" required value={businessData.email} onChange={e => setBusinessData({...businessData, email: e.target.value})} className="w-full bg-slate-50 border border-slate-100 rounded-2xl py-4 px-6 font-bold" /></div>
                                     <div className="space-y-3 md:col-span-2"><label className="block text-[10px] font-black uppercase text-slate-400 ml-2">{t('taxNumber')}</label><input type="text" required value={businessData.taxNumber} onChange={e => setBusinessData({...businessData, taxNumber: e.target.value.replace(/\D/g, '')})} className="w-full bg-slate-50 border border-slate-200 rounded-2xl py-4 px-6 font-bold" /></div>
                                     <div className="space-y-3 md:col-span-2"><label className="block text-[10px] font-black uppercase text-slate-400 ml-2">Matična številka</label><input type="text" required value={businessData.regNumber} onChange={e => setBusinessData({...businessData, regNumber: e.target.value.replace(/\D/g, '')})} className="w-full bg-slate-50 border border-slate-200 rounded-2xl py-4 px-6 font-bold" /></div>
                                     <div className="space-y-3 md:col-span-2"><label className="block text-[10px] font-black uppercase text-slate-400 ml-2">Ulica in hišna številka (Sedež podjetja)</label><input type="text" required value={businessData.companyStreet} onChange={e => setBusinessData({...businessData, companyStreet: e.target.value})} className="w-full bg-slate-50 border border-slate-200 rounded-2xl py-4 px-6 font-bold" /></div>
                                     <div className="space-y-3"><label className="block text-[10px] font-black uppercase text-slate-400 ml-2">{t('companyCity')}</label><input type="text" required value={businessData.companyCity} onChange={e => setBusinessData({...businessData, companyCity: e.target.value})} className="w-full bg-slate-50 border border-slate-200 rounded-2xl py-4 px-6 font-bold" /></div>
                                     <div className="space-y-3"><label className="block text-[10px] font-black uppercase text-slate-400 ml-2">{t('companyPostalCode')}</label><input type="text" required value={businessData.companyPostalCode} onChange={e => setBusinessData({...businessData, companyPostalCode: e.target.value})} className="w-full bg-slate-50 border border-slate-200 rounded-2xl py-4 px-6 font-bold" /></div>
+                                    <div className="space-y-3 md:col-span-2"><label className="block text-[10px] font-black uppercase text-slate-400 ml-2">Ali ste zavezanec za DDV?</label>
+                                        <select value={businessData.vatStatus} onChange={e => setBusinessData({...businessData, vatStatus: e.target.value, vatId: e.target.value === 'payer' ? businessData.vatId : ''})} className="w-full bg-slate-50 border border-slate-200 rounded-2xl py-4 px-6 font-bold cursor-pointer">
+                                            <option value="exempt_small">Ne (nisem zavezanec po 94. členu ZDDV-1)</option>
+                                            <option value="payer">Da</option>
+                                        </select>
+                                    </div>
+                                    {businessData.vatStatus === 'payer' && (
+                                        <div className="space-y-3 md:col-span-2"><label className="block text-[10px] font-black uppercase text-slate-400 ml-2">ID za DDV (z oznako države, npr. SI12345678)</label><input type="text" required placeholder="SI12345678" value={businessData.vatId} onChange={e => setBusinessData({...businessData, vatId: e.target.value.toUpperCase().replace(/\s/g, '')})} className="w-full bg-slate-50 border border-slate-200 rounded-2xl py-4 px-6 font-bold" /></div>
+                                    )}
                                     <div className="space-y-3 md:col-span-2"><label className="block text-[10px] font-black uppercase text-slate-400 ml-2">Zastopnik (Ime in priimek)</label><input type="text" required value={businessData.representative} onChange={e => setBusinessData({...businessData, representative: e.target.value})} className="w-full bg-slate-50 border border-slate-100 rounded-2xl py-4 px-6 font-bold" /></div>
                                 </>
                             )}

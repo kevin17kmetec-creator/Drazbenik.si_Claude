@@ -1,11 +1,12 @@
 import React, { useState, useEffect } from 'react';
-import { X, CheckCircle, AlertTriangle } from 'lucide-react';
+import { X, CheckCircle, AlertTriangle, MapPin, Truck } from 'lucide-react';
 import { doc, getDoc } from 'firebase/firestore';
 import { db, auth } from '../../lib/firebase';
 import { AuctionItem, SubscriptionTier } from '../../types';
 import { Portal } from '../ui/Portal';
 import { LoadingButton } from '../ui/Common';
 import { useFeePreview } from '../../lib/useFeePreview';
+import { getAuthHeaders } from '../../lib/authFetch';
 import type { AmlStatus } from '../../lib/identityVerification';
 
 export const ConfirmBidModal: React.FC<{
@@ -26,6 +27,21 @@ export const ConfirmBidModal: React.FC<{
   const [timeLeft, setTimeLeft] = useState(0);
   const [hasBidOnAuction, setHasBidOnAuction] = useState<boolean>(true);
   const [acceptedBidTerms, setAcceptedBidTerms] = useState<boolean>(false);
+  // Deutscher Kommentar: Uebergabeart vor dem Gebot waehlen (bei Auktionen mit Abholung UND Versand), damit die Endsumme klar ist
+  const deliveryOption: string | null = (item as any)?.delivery_option || null;
+  const rawShip = (item as any)?.shipping_cost;
+  const shipNum = rawShip === undefined || rawShip === null || rawShip === '' ? NaN : Number(rawShip);
+  const shippingCostCents = Number.isFinite(shipNum) && shipNum > 0 ? Math.round(shipNum * 100) : 0;
+  const [deliveryChoice, setDeliveryChoice] = useState<'pickup' | 'post' | null>(null);
+
+  useEffect(() => {
+    if (!isOpen || !item?.id) return;
+    if (deliveryOption === 'pickup_only') { setDeliveryChoice('pickup'); return; }
+    if (deliveryOption === 'shipping_only') { setDeliveryChoice('post'); return; }
+    let saved: string | null = null;
+    try { saved = localStorage.getItem(`delivery_choice_${item.id}`); } catch (e) {}
+    setDeliveryChoice(saved === 'pickup' || saved === 'post' ? saved : null);
+  }, [isOpen, item?.id, deliveryOption]);
 
   useEffect(() => {
     setBidAmount(initialBidAmount.toString());
@@ -77,7 +93,7 @@ export const ConfirmBidModal: React.FC<{
 
   // Deutscher Kommentar: Jahreslimit - gesperrt, wenn bereits ueberschritten; Warnung, wenn dieses Gebot (bei Zuschlag) das Limit sprengen wuerde
   const amlBlocked = amlStatus?.exceeded === true;
-  const projectedAmlEur = amlStatus ? amlStatus.totalEur + (previewData?.totalCents ?? numBid * 100) / 100 : 0;
+  const projectedAmlEur = amlStatus ? amlStatus.totalEur + ((previewData?.totalCents ?? numBid * 100)) / 100 : 0;
   const amlWarn = !!amlStatus && !amlStatus.verified && !amlBlocked && projectedAmlEur > amlStatus.limitEur;
 
   const d = Math.floor(timeLeft / (3600 * 24));
@@ -85,12 +101,25 @@ export const ConfirmBidModal: React.FC<{
   const m = Math.floor((timeLeft % 3600) / 60);
   const s = Math.floor(timeLeft % 60);
 
-  const isSubmitDisabled = loading || previewLoading || !!previewError || (!hasBidOnAuction && !acceptedBidTerms) || amlBlocked;
+  const needsDeliveryChoice = deliveryOption === 'both' && !deliveryChoice;
+  const shippingCents = deliveryChoice === 'post' ? shippingCostCents : 0;
+  const isSubmitDisabled = loading || previewLoading || !!previewError || (!hasBidOnAuction && !acceptedBidTerms) || amlBlocked || needsDeliveryChoice;
 
   const handleConfirm = async () => {
     if (isSubmitDisabled || !previewData) return;
     setLoading(true);
     try {
+      // Deutscher Kommentar: Wahl merken (lokal und auf dem Server) - sie ist bei der Zahlung vorausgewaehlt und bis dahin aenderbar
+      if (deliveryOption === 'both' && deliveryChoice) {
+        try { localStorage.setItem(`delivery_choice_${item.id}`, deliveryChoice); } catch (e) {}
+        try {
+          await fetch('/api/auctions/delivery-choice', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...(await getAuthHeaders()) },
+            body: JSON.stringify({ auction_id: item.id, choice: deliveryChoice })
+          });
+        } catch (e) {}
+      }
       await onConfirm(numBid, previewData, acceptedBidTerms);
     } catch (e) {
       console.error("Bid submission error:", e);
@@ -139,6 +168,28 @@ export const ConfirmBidModal: React.FC<{
               {t('bidTermsAccept')}
             </p>
 
+            {deliveryOption === 'both' && (
+              <div className="mb-4">
+                <p className="text-xs font-black text-[#0A1128] mb-2">Kako želite prevzeti predmet?</p>
+                <div className="grid grid-cols-2 gap-2">
+                  {([['pickup', 'Osebni prevzem', 'brez poštnine'], ['post', 'Pošiljanje po pošti', shippingCostCents > 0 ? `+ € ${(shippingCostCents / 100).toLocaleString('sl-SI', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : 'brez doplačila']] as const).map(([val, label, sub]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => setDeliveryChoice(val)}
+                      aria-pressed={deliveryChoice === val}
+                      className={`flex flex-col items-center gap-1 p-3 rounded-2xl border-2 text-center transition-all ${deliveryChoice === val ? 'border-[#FEBA4F] bg-[#FEBA4F]/10' : 'border-slate-200 bg-white hover:border-slate-300'}`}
+                    >
+                      {val === 'pickup' ? <MapPin size={18} className="text-[#0A1128]" /> : <Truck size={18} className="text-[#0A1128]" />}
+                      <span className="text-xs font-black text-[#0A1128]">{label}</span>
+                      <span className="text-[11px] font-bold text-slate-500">{sub}</span>
+                    </button>
+                  ))}
+                </div>
+                <p className="text-[11px] text-slate-500 mt-1.5">{needsDeliveryChoice ? 'Izberite način predaje, da vidite končni znesek.' : 'Izbiro lahko do plačila še spremenite.'}</p>
+              </div>
+            )}
+
             <div className="space-y-2 mb-4 relative min-h-[80px]">
               {previewLoading && (
                 <div className="absolute inset-0 bg-white/80 backdrop-blur-sm z-10 flex items-center justify-center">
@@ -173,10 +224,23 @@ export const ConfirmBidModal: React.FC<{
               )}
             </div>
 
+            {deliveryChoice === 'post' && !previewError && (
+              <div className="flex justify-between items-center text-slate-500 text-sm mb-2">
+                <span>Poštnina (pripada prodajalcu):</span>
+                <span>{shippingCostCents > 0 ? `€ ${(shippingCostCents / 100).toLocaleString('sl-SI', {minimumFractionDigits: 2, maximumFractionDigits: 2})}` : 'brez doplačila'}</span>
+              </div>
+            )}
+            {deliveryChoice === 'pickup' && deliveryOption === 'both' && !previewError && (
+              <div className="flex justify-between items-center text-slate-500 text-sm mb-2">
+                <span>Osebni prevzem:</span>
+                <span>brez poštnine</span>
+              </div>
+            )}
+
             <div className="border-t border-slate-300 pt-2 mb-2">
               <div className="flex justify-between items-center font-bold text-lg text-[#0A1128]">
                 <span>Skupaj za plačilo ob zmagi:</span>
-                <span>€ {((previewData?.totalCents ?? numBid * 100) / 100).toLocaleString('sl-SI', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</span>
+                <span>€ {(((previewData?.totalCents ?? numBid * 100) + shippingCents) / 100).toLocaleString('sl-SI', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</span>
               </div>
               <p className="text-[11px] text-slate-500 mt-1">
                 Provizija se obračuna po vašem paketu: <strong className="text-[#0A1128]">{tierSlo}</strong>.

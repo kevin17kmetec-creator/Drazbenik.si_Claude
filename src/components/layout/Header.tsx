@@ -1,6 +1,6 @@
 import { useServerAdmin } from '../../lib/useServerAdmin';
 import React, { useState, useMemo, useRef, useEffect } from 'react';
-import { Star, Search, Globe, ChevronDown, User, PlusCircle, Trophy, Eye, CreditCard, Settings, LogOut, ChevronRight, Gavel, MessageSquare, FileText, Menu, X, MapPin, Tag } from 'lucide-react';
+import { PlayCircle, Wallet, Gift, Star, Search, Globe, ChevronDown, User, PlusCircle, Trophy, Eye, CreditCard, Settings, LogOut, ChevronRight, Gavel, MessageSquare, FileText, Menu, X, MapPin, Tag } from 'lucide-react';
 import { ViewState, Region, Category, AuctionItem } from "../../types";
 import { Portal } from '../ui/Portal';
 import { useChat } from "../../context/ChatContext";
@@ -10,6 +10,7 @@ import { getUserAuctionCycle, normalizeRegionName } from "../../lib/utils";
 import { getFounderStatus } from "../../lib/promotions";
 import { TERMS_VERSION } from '../../lib/termsVersion';
 import { NotificationBell, NotificationItem } from './NotificationBell';
+import { usePayoutBalance } from '../../lib/usePayoutBalance';
 
 export const Header: React.FC<{ 
   isTermsBarReady?: boolean;
@@ -21,10 +22,11 @@ export const Header: React.FC<{
   onRegionSelect: (reg: Region | null) => void;
   onCategorySelect: (cat: Category | null) => void;
   onLastChance: () => void;
+  onHowItWorks?: () => void;
   onLogin: () => void;
   onRegister?: () => void;
   onLogout: () => void;
-  onSettings: (tab?: 'profile' | 'personal' | 'stripe') => void;
+  onSettings: (tab?: 'profile' | 'personal' | 'stripe' | 'promotions') => void;
   onSubscriptions: () => void;
   onCreateAuction: () => void;
   onMyWinnings: () => void;
@@ -49,12 +51,17 @@ export const Header: React.FC<{
   t: (k: string) => string;
   auctions: AuctionItem[];
   newWinningsCount?: number;
+  // Deutscher Kommentar: Neue nicht verkaufte bzw. verkaufte Auktionen seit dem letzten Besuch der Seite
+  unsoldBadgeCount?: number;
+  soldBadgeCount?: number;
   userEmail?: string;
   userProfilePicture?: string;
   userData?: any;
-}> = ({ isTermsBarReady = false, notifications = [], onMarkNotificationRead, onSelectNotification, onHome, onSearch, onRegionSelect, onRegionsChange, selectedRegions = [], onCategorySelect, onLastChance, onLogin, onRegister, onLogout, onSettings, onSubscriptions, onCreateAuction, onMyWinnings, onMyBids, onMySold, onMyUnsold, onMyReviews, onWatchlist, onMessages, onAcceptTerms, activeView, selectedRegion, selectedCategory, isLoggedIn, isAuthLoading, isVerified, language, onLanguageChange, t, auctions, newWinningsCount, userEmail, userProfilePicture, userData, onAdminAccounting }) => {
+}> = ({ isTermsBarReady = false, notifications = [], onMarkNotificationRead, onSelectNotification, onHome, onSearch, onRegionSelect, onRegionsChange, selectedRegions = [], onCategorySelect, onLastChance, onHowItWorks, onLogin, onRegister, onLogout, onSettings, onSubscriptions, onCreateAuction, onMyWinnings, onMyBids, onMySold, onMyUnsold, onMyReviews, onWatchlist, onMessages, onAcceptTerms, activeView, selectedRegion, selectedCategory, isLoggedIn, isAuthLoading, isVerified, language, onLanguageChange, t, auctions, newWinningsCount, unsoldBadgeCount = 0, soldBadgeCount = 0, userEmail, userProfilePicture, userData, onAdminAccounting }) => {
   const serverAdmin = useServerAdmin(userData?.id);
   const { unreadMessageCount } = useChat();
+  // Deutscher Kommentar: Auszahlbarer Betrag fuer Verkaeufer mit eingerichtetem Auszahlungskonto
+  const payableCents = usePayoutBalance(userData?.id, isLoggedIn && userData?.stripe_onboarding_complete === true, notifications.length);
 
   const [isRegOpen, setIsRegOpen] = useState(false);
   const [isCatOpen, setIsCatOpen] = useState(false);
@@ -124,8 +131,8 @@ export const Header: React.FC<{
     }
   }, [isMobileDrawerOpen, isUserMenuOpen, isLangOpen]);
 
-  // Profile badge zeigt nur gewonnene Auktionen
-  const wonAuctionsBadge = newWinningsCount || 0;
+  // Deutscher Kommentar: Profilmarke = neue Gewinne + neue nicht verkaufte + neue verkaufte Auktionen
+  const wonAuctionsBadge = (newWinningsCount || 0) + (unsoldBadgeCount || 0) + (soldBadgeCount || 0);
   let monthlyAuctionsCount = 0;
   let userLimit = 5;
   let cycleResetDate: Date | null = null;
@@ -261,7 +268,22 @@ export const Header: React.FC<{
         </div>
 
         {/* Desktop-Aktionen (Sprache, Benachrichtigungen, Profil / Login) */}
-        <div className="hidden md:flex items-center gap-3">
+        <div className="hidden md:flex items-center gap-2 lg:gap-3">
+          {/* Deutscher Kommentar: Auszahlbarer Betrag - Klick oeffnet die Unterseite Auszahlungen */}
+          {!isAuthLoading && isLoggedIn && payableCents !== null && (
+            <button
+              onClick={() => onSettings('stripe')}
+              title="Na voljo za izplačilo. Klik odpre izplačila."
+              aria-label={`Na voljo za izplačilo: ${(payableCents / 100).toFixed(2).replace('.', ',')} €`}
+              className={`flex items-center gap-2 pl-2.5 pr-3.5 py-1.5 rounded-xl border transition-all min-h-[40px] whitespace-nowrap ${payableCents > 0 ? 'bg-emerald-500/10 border-emerald-400/40 hover:bg-emerald-500/20' : 'bg-white/5 border-white/10 hover:bg-white/10'}`}
+            >
+              <Wallet size={16} className={payableCents > 0 ? 'text-emerald-300' : 'text-slate-400'} />
+              <span className="flex flex-col items-start leading-none">
+                <span className="hidden xl:block text-[8px] font-black uppercase tracking-widest text-slate-400">Za izplačilo</span>
+                <span className={`text-[13px] font-black ${payableCents > 0 ? 'text-emerald-300' : 'text-slate-300'}`}>{(payableCents / 100).toLocaleString('sl-SI', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} €</span>
+              </span>
+            </button>
+          )}
           {/* Deutscher Kommentar: Schnellzugriff auf wichtige Aktionen direkt in der Kopfzeile */}
           {!isAuthLoading && isLoggedIn && (
             <button
@@ -270,42 +292,53 @@ export const Header: React.FC<{
               className={`flex items-center gap-2 px-3 xl:px-5 py-2.5 rounded-xl font-black text-[11px] uppercase tracking-wider transition-all min-h-[40px] shadow-lg whitespace-nowrap ${activeView === 'createAuction' ? 'bg-white text-[#0A1128]' : 'bg-[#FEBA4F] text-[#0A1128] hover:bg-white'}`}
             >
               <PlusCircle size={16} />
-              <span className="hidden lg:inline">{t('createAuction')}</span>
+              <span className="hidden xl:inline">{t('createAuction')}</span>
             </button>
           )}
+          {/* Deutscher Kommentar: Symbolgruppe in einer gemeinsamen Leiste - ruhigeres Bild statt vier einzelner Rahmen */}
           {isLoggedIn && (
-            <button
-              onClick={onMyWinnings}
-              title={t('myWinnings')}
-              className={`relative flex items-center gap-2 px-3 xl:px-4 py-2.5 rounded-xl border font-black text-[11px] uppercase tracking-wider transition-all min-h-[40px] whitespace-nowrap ${activeView === 'winnings' ? 'bg-[#FEBA4F] text-[#0A1128] border-transparent' : 'bg-white/5 border-white/10 text-white hover:bg-white/10'}`}
-            >
-              <Trophy size={16} className={activeView === 'winnings' ? '' : 'text-[#FEBA4F]'} />
-              <span className="hidden xl:inline">{t('myWinnings')}</span>
-              {wonAuctionsBadge > 0 && (
-                <span className="absolute -top-2 -right-2 bg-red-600 text-white text-[10px] font-extrabold min-w-[20px] h-5 px-1 flex items-center justify-center rounded-full border-2 border-[#0A1128] animate-pulse shadow-lg">{wonAuctionsBadge > 9 ? '9+' : wonAuctionsBadge}</span>
-              )}
-            </button>
-          )}
-          {isLoggedIn && (
-            <>
+            <div className="flex items-center gap-0.5 rounded-2xl bg-white/5 border border-white/10 p-1">
+              <button
+                onClick={onMyWinnings}
+                title={t('myWinnings')}
+                aria-label={t('myWinnings')}
+                className={`relative p-3 min-w-[40px] min-h-[40px] rounded-xl transition-all flex items-center justify-center ${activeView === 'winnings' ? 'bg-[#FEBA4F] text-[#0A1128]' : 'text-white hover:bg-white/10 hover:text-[#FEBA4F]'}`}
+              >
+                <Trophy size={16} />
+                {(newWinningsCount || 0) > 0 && (
+                  <span className="absolute -top-2 -right-2 bg-red-600 text-white text-[10px] font-extrabold min-w-[20px] h-5 px-1 flex items-center justify-center rounded-full border-2 border-[#0A1128] animate-pulse shadow-lg">{(newWinningsCount || 0) > 9 ? '9+' : (newWinningsCount || 0)}</span>
+                )}
+              </button>
               <NotificationBell
+                compact
                 language={language}
                 notifications={notifications}
                 onMarkRead={onMarkNotificationRead || (() => {})}
                 onSelectNotification={onSelectNotification || (() => {})}
               />
-              <button 
-                onClick={onMessages} 
-                className={`relative bg-white/5 p-3 rounded-xl border border-white/10 transition-all text-white flex items-center justify-center min-w-[40px] min-h-[40px] ${activeView === 'messages' ? 'bg-[#FEBA4F] text-[#0A1128] border-transparent' : 'hover:bg-white/10 hover:text-[#FEBA4F]'}`}
+              <button
+                onClick={onMessages}
+                title={t('messages') || 'Sporočila'}
+                aria-label="Sporočila"
+                className={`relative p-3 min-w-[40px] min-h-[40px] rounded-xl transition-all flex items-center justify-center ${activeView === 'messages' ? 'bg-[#FEBA4F] text-[#0A1128]' : 'text-white hover:bg-white/10 hover:text-[#FEBA4F]'}`}
               >
                 <MessageSquare size={16} />
                 {unreadMessageCount !== undefined && unreadMessageCount > 0 && (
-                    <span className="absolute -top-2.5 -right-2.5 bg-red-600 text-white text-[11px] font-extrabold w-6 h-6 flex items-center justify-center rounded-full border-2 border-[#0A1128] animate-pulse shadow-lg select-none">
-                        {unreadMessageCount > 9 ? '9+' : unreadMessageCount}
-                    </span>
+                  <span className="absolute -top-2.5 -right-2.5 bg-red-600 text-white text-[11px] font-extrabold w-6 h-6 flex items-center justify-center rounded-full border-2 border-[#0A1128] animate-pulse shadow-lg select-none">
+                    {unreadMessageCount > 9 ? '9+' : unreadMessageCount}
+                  </span>
                 )}
               </button>
-            </>
+              {/* Deutscher Kommentar: Schneller Zugang zum Einladungslink (Freunde einladen) */}
+              <button
+                onClick={() => onSettings('promotions')}
+                title="Povabi prijatelja in pridobi dodatne objave"
+                aria-label="Povabi prijatelja"
+                className="relative p-3 min-w-[40px] min-h-[40px] rounded-xl transition-all flex items-center justify-center text-[#FEBA4F] hover:bg-[#FEBA4F] hover:text-[#0A1128]"
+              >
+                <Gift size={16} />
+              </button>
+            </div>
           )}
 
           {/* Desktop Sprachauswahl */}
@@ -344,7 +377,7 @@ export const Header: React.FC<{
               <div className="relative" ref={userMenuRef}>
                 <button 
                   onClick={() => setIsUserMenuOpen(!isUserMenuOpen)} 
-                  className="flex items-center gap-3 bg-white text-[#0A1128] px-6 py-2.5 rounded-xl font-black text-sm shadow-xl hover:bg-slate-50 transition-colors min-h-[40px]"
+                  className="flex items-center gap-2.5 bg-white text-[#0A1128] px-4 py-2.5 rounded-xl font-black text-sm shadow-xl hover:bg-slate-50 transition-colors min-h-[40px]"
                 >
                 {wonAuctionsBadge > 0 && (
                   <span className="absolute -top-1 -right-1 bg-red-600 text-white text-[10px] font-bold w-4 h-4 flex items-center justify-center rounded-full animate-pulse">{wonAuctionsBadge > 9 ? '9+' : wonAuctionsBadge}</span>
@@ -363,7 +396,7 @@ export const Header: React.FC<{
                 ) : (
                     <User size={18} />
                 )}
-                <span>{t('myProfile')}</span>
+                <span className="whitespace-nowrap">{t('myProfile')}</span>
                 <ChevronDown size={14} className={isUserMenuOpen ? 'rotate-180 transition-transform' : 'transition-transform'}/>
               </button>
               {isUserMenuOpen && (
@@ -445,10 +478,11 @@ export const Header: React.FC<{
                       )}
                     </button>
                     <button onClick={() => { onMyBids(); setIsUserMenuOpen(false); }} className="w-full flex items-center gap-3 px-6 py-4 hover:bg-slate-50 transition-colors text-xs font-black uppercase tracking-widest"><Gavel size={18} /> {t('myBids')}</button>
-                    <button onClick={() => { onMySold?.(); setIsUserMenuOpen(false); }} className="w-full flex items-center gap-3 px-6 py-4 hover:bg-slate-50 transition-colors text-xs font-black uppercase tracking-widest"><CreditCard size={18} /> {t('soldAuctions')}</button>
-                    <button onClick={() => { onMyUnsold?.(); setIsUserMenuOpen(false); }} className="w-full flex items-center gap-3 px-6 py-4 hover:bg-slate-50 transition-colors text-xs font-black uppercase tracking-widest"><Settings size={18} /> {t('unsoldAuctions')}</button>
+                    <button onClick={() => { onMySold?.(); setIsUserMenuOpen(false); }} className="w-full flex items-center gap-3 px-6 py-4 hover:bg-slate-50 transition-colors text-xs font-black uppercase tracking-widest"><CreditCard size={18} /> {t('soldAuctions')} {soldBadgeCount > 0 && (<span className="ml-auto bg-red-600 text-white text-[10px] font-bold px-2 py-0.5 rounded-full">{soldBadgeCount}</span>)}</button>
+                    <button onClick={() => { onMyUnsold?.(); setIsUserMenuOpen(false); }} className="w-full flex items-center gap-3 px-6 py-4 hover:bg-slate-50 transition-colors text-xs font-black uppercase tracking-widest"><Settings size={18} /> {t('unsoldAuctions')} {unsoldBadgeCount > 0 && (<span className="ml-auto bg-red-600 text-white text-[10px] font-bold px-2 py-0.5 rounded-full">{unsoldBadgeCount}</span>)}</button>
                     <button onClick={() => { onWatchlist(); setIsUserMenuOpen(false); }} className="w-full flex items-center gap-3 px-6 py-4 hover:bg-slate-50 transition-colors text-xs font-black uppercase tracking-widest"><Eye size={18} /> {t('watchlist')}</button>
                     <button onClick={() => { onSubscriptions(); setIsUserMenuOpen(false); }} className="w-full flex items-center gap-3 px-6 py-4 hover:bg-slate-50 transition-colors text-xs font-black uppercase tracking-widest"><CreditCard size={18} /> {t('subscriptions')}</button>
+                    <button onClick={() => { onSettings('promotions'); setIsUserMenuOpen(false); }} className="w-full flex items-center gap-3 px-6 py-4 hover:bg-slate-50 transition-colors text-xs font-black uppercase tracking-widest text-[#0A1128]"><Gift size={16} className="text-[#FEBA4F]" /> Povabi prijatelja</button>
                     <button onClick={() => { onSettings(); setIsUserMenuOpen(false); }} className="w-full flex items-center gap-3 px-6 py-4 hover:bg-slate-50 transition-colors text-xs font-black uppercase tracking-widest"><Settings size={18} /> {t('settings')}</button>
                     {(serverAdmin || userData?.role === 'admin' || userData?.isAdmin === true || ((import.meta.env.VITE_ADMIN_UIDS as string) || '').split(',').map((s: string) => s.trim()).includes(userData?.id)) && onAdminAccounting && (
                       <button onClick={() => { onAdminAccounting(); setIsUserMenuOpen(false); }} className="w-full flex items-center gap-3 px-6 py-4 hover:bg-slate-50 transition-colors text-xs font-black uppercase tracking-widest text-[#0A1128] border-t border-slate-100">
@@ -495,6 +529,13 @@ export const Header: React.FC<{
                         {unreadMessageCount > 9 ? '9+' : unreadMessageCount}
                     </span>
                 )}
+              </button>
+              <button
+                onClick={() => onSettings('promotions')}
+                aria-label="Povabi prijatelja"
+                className="hidden min-[420px]:flex relative bg-[#FEBA4F]/10 p-2 rounded-xl border border-[#FEBA4F]/40 text-[#FEBA4F] min-w-[40px] min-h-[40px] items-center justify-center"
+              >
+                <Gift size={17} />
               </button>
             </>
           )}
@@ -582,9 +623,23 @@ export const Header: React.FC<{
             )}
         </div>
 
+        {/* Deutscher Kommentar: Erklaerseite "Kako deluje" direkt in der Kopfzeile */}
+        {onHowItWorks && (
+          <button
+            onClick={onHowItWorks}
+            className={`ml-auto flex items-center gap-2 px-3 py-2 rounded-xl border transition-all font-black text-xs md:text-sm uppercase tracking-wider md:tracking-widest ${
+              activeView === 'howItWorks'
+                ? 'bg-white text-[#0A1128] border-white'
+                : 'bg-white/5 border-white/20 text-white hover:bg-white hover:text-[#0A1128]'
+            }`}
+          >
+            <PlayCircle size={16} className="text-[#FEBA4F]" />
+            <span>{t('howItWorks')}</span>
+          </button>
+        )}
         <button 
             onClick={onLastChance} 
-            className="ml-auto flex items-center gap-2 px-4 py-2 rounded-xl bg-[#FEBA4F]/10 border border-[#FEBA4F]/30 hover:bg-[#FEBA4F] hover:text-[#0A1128] transition-all text-[#FEBA4F] font-black group shadow-sm text-xs md:text-sm uppercase tracking-wider md:tracking-widest"
+            className={`${onHowItWorks ? 'ml-3' : 'ml-auto'} flex items-center gap-2 px-4 py-2 rounded-xl bg-[#FEBA4F]/10 border border-[#FEBA4F]/30 hover:bg-[#FEBA4F] hover:text-[#0A1128] transition-all text-[#FEBA4F] font-black group shadow-sm text-xs md:text-sm uppercase tracking-wider md:tracking-widest`}
         >
             <span>{t('lastChance')}</span> 
             <ChevronRight size={16} className="group-hover:translate-x-1 transition-transform" />
@@ -656,6 +711,23 @@ export const Header: React.FC<{
                   </div>
                 )}
 
+                {/* Deutscher Kommentar: Auszahlbarer Betrag (nur Verkaeufer mit Auszahlungskonto) - Klick oeffnet die Unterseite Auszahlungen */}
+                {payableCents !== null && (
+                  <button
+                    onClick={() => { onSettings('stripe'); setIsMobileDrawerOpen(false); }}
+                    className={`w-full flex items-center justify-between gap-3 p-3.5 rounded-2xl border text-left transition-colors ${payableCents > 0 ? 'bg-emerald-500/10 border-emerald-400/40' : 'bg-white/5 border-white/10'}`}
+                  >
+                    <span className="flex items-center gap-3">
+                      <Wallet size={22} className={payableCents > 0 ? 'text-emerald-300' : 'text-slate-400'} />
+                      <span className="flex flex-col leading-tight">
+                        <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">Na voljo za izplačilo</span>
+                        <span className={`text-xl font-black ${payableCents > 0 ? 'text-emerald-300' : 'text-slate-200'}`}>{(payableCents / 100).toLocaleString('sl-SI', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} €</span>
+                      </span>
+                    </span>
+                    <ChevronRight size={18} className="text-slate-400 shrink-0" />
+                  </button>
+                )}
+
                 {/* Primaere Aktion: Dražba objaviti */}
                 <button 
                   onClick={() => { onCreateAuction(); setIsMobileDrawerOpen(false); }} 
@@ -666,13 +738,14 @@ export const Header: React.FC<{
 
                 {/* Links zu Benutzerseiten */}
                 <div className="flex flex-col gap-1 border-t border-white/10 pt-2">
+                  <p className="px-3 pt-3 pb-1 text-[10px] font-black uppercase tracking-widest text-slate-500">Nakupi</p>
                   <button 
                     onClick={() => { onMyWinnings(); setIsMobileDrawerOpen(false); }} 
                     className="flex items-center justify-between px-3 py-2.5 rounded-xl hover:bg-white/5 text-xs font-black uppercase tracking-wider text-slate-200 min-h-[40px]"
                   >
                     <span className="flex items-center gap-2.5"><Trophy size={16} className="text-[#FEBA4F]" /> {t('myWinnings')}</span>
-                    {wonAuctionsBadge > 0 && (
-                      <span className="bg-red-600 text-white text-[10px] font-bold px-2 py-0.5 rounded-full">{wonAuctionsBadge}</span>
+                    {(newWinningsCount || 0) > 0 && (
+                      <span className="bg-red-600 text-white text-[10px] font-bold px-2 py-0.5 rounded-full">{(newWinningsCount || 0)}</span>
                     )}
                   </button>
 
@@ -684,10 +757,25 @@ export const Header: React.FC<{
                   </button>
 
                   <button 
+                    onClick={() => { onWatchlist(); setIsMobileDrawerOpen(false); }} 
+                    className="flex items-center gap-2.5 px-3 py-2.5 rounded-xl hover:bg-white/5 text-xs font-black uppercase tracking-wider text-slate-200 min-h-[40px]"
+                  >
+                    <Eye size={16} className="text-[#FEBA4F]" /> {t('watchlist')}
+                  </button>
+
+                  <p className="px-3 pt-3 pb-1 text-[10px] font-black uppercase tracking-widest text-slate-500">Prodaja</p>
+                  <button 
                     onClick={() => { onMySold?.(); setIsMobileDrawerOpen(false); }} 
                     className="flex items-center gap-2.5 px-3 py-2.5 rounded-xl hover:bg-white/5 text-xs font-black uppercase tracking-wider text-slate-200 min-h-[40px]"
                   >
-                    <CreditCard size={16} className="text-[#FEBA4F]" /> {t('soldAuctions')}
+                    <CreditCard size={16} className="text-[#FEBA4F]" /> {t('soldAuctions')} {soldBadgeCount > 0 && (<span className="ml-auto bg-red-600 text-white text-[10px] font-bold px-2 py-0.5 rounded-full">{soldBadgeCount}</span>)}
+                  </button>
+
+                  <button 
+                    onClick={() => { onMyUnsold?.(); setIsMobileDrawerOpen(false); }} 
+                    className="flex items-center gap-2.5 px-3 py-2.5 rounded-xl hover:bg-white/5 text-xs font-black uppercase tracking-wider text-slate-200 min-h-[40px]"
+                  >
+                    <Tag size={16} className="text-[#FEBA4F]" /> {t('unsoldAuctions')} {unsoldBadgeCount > 0 && (<span className="ml-auto bg-red-600 text-white text-[10px] font-bold px-2 py-0.5 rounded-full">{unsoldBadgeCount}</span>)}
                   </button>
 
                   <button 
@@ -697,25 +785,19 @@ export const Header: React.FC<{
                     <Star size={16} className="text-[#FEBA4F]" /> Moje ocene {myReviewCount > 0 ? `(${myRating.toFixed(1).replace('.', ',')} · ${myReviewCount})` : ''}
                   </button>
 
-                  <button 
-                    onClick={() => { onMyUnsold?.(); setIsMobileDrawerOpen(false); }} 
-                    className="flex items-center gap-2.5 px-3 py-2.5 rounded-xl hover:bg-white/5 text-xs font-black uppercase tracking-wider text-slate-200 min-h-[40px]"
-                  >
-                    <Settings size={16} className="text-[#FEBA4F]" /> {t('unsoldAuctions')}
-                  </button>
-
-                  <button 
-                    onClick={() => { onWatchlist(); setIsMobileDrawerOpen(false); }} 
-                    className="flex items-center gap-2.5 px-3 py-2.5 rounded-xl hover:bg-white/5 text-xs font-black uppercase tracking-wider text-slate-200 min-h-[40px]"
-                  >
-                    <Eye size={16} className="text-[#FEBA4F]" /> {t('watchlist')}
-                  </button>
-
+                  <p className="px-3 pt-3 pb-1 text-[10px] font-black uppercase tracking-widest text-slate-500">Račun</p>
                   <button 
                     onClick={() => { onSubscriptions(); setIsMobileDrawerOpen(false); }} 
                     className="flex items-center gap-2.5 px-3 py-2.5 rounded-xl hover:bg-white/5 text-xs font-black uppercase tracking-wider text-slate-200 min-h-[40px]"
                   >
                     <CreditCard size={16} className="text-[#FEBA4F]" /> {t('subscriptions')}
+                  </button>
+
+                  <button 
+                    onClick={() => { onSettings('promotions'); setIsMobileDrawerOpen(false); }} 
+                    className="flex items-center gap-2.5 px-3 py-2.5 rounded-xl bg-[#FEBA4F]/10 border border-[#FEBA4F]/30 text-xs font-black uppercase tracking-wider text-[#FEBA4F] min-h-[40px]"
+                  >
+                    <Gift size={16} /> Povabi prijatelja
                   </button>
 
                   <button 
@@ -768,6 +850,15 @@ export const Header: React.FC<{
                 <span>{t('allAuctions')}</span>
               </button>
 
+              {onHowItWorks && (
+                <button
+                  onClick={() => { onHowItWorks(); setIsMobileDrawerOpen(false); }}
+                  className="flex items-center gap-2.5 px-3 py-2.5 rounded-xl bg-white/5 border border-white/20 text-white text-xs font-black uppercase tracking-wider min-h-[40px]"
+                >
+                  <PlayCircle size={16} className="text-[#FEBA4F]" />
+                  <span>{t('howItWorks')}</span>
+                </button>
+              )}
               <button 
                 onClick={() => { onLastChance(); setIsMobileDrawerOpen(false); }} 
                 className="flex items-center justify-between px-3 py-2.5 rounded-xl bg-[#FEBA4F]/10 border border-[#FEBA4F]/30 text-[#FEBA4F] text-xs font-black uppercase tracking-wider min-h-[40px]"
