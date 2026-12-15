@@ -391,7 +391,7 @@ export const HowItWorksView: React.FC<Props> = ({ language, isLoggedIn, onNaviga
   const go = (view: ViewState, needsLogin: boolean) => onNavigate(needsLogin && !isLoggedIn ? "login" : view);
 
   return (
-    <div className="max-w-5xl mx-auto w-full px-3 sm:px-5 py-6 sm:py-10 animate-in">
+    <div className="max-w-6xl mx-auto w-full px-3 sm:px-5 py-6 sm:py-10 animate-in">
       <button
         onClick={onBack}
         className="flex items-center gap-2 text-slate-400 mb-5 font-black uppercase text-[10px] tracking-widest hover:text-[#0A1128] transition-colors"
@@ -399,9 +399,9 @@ export const HowItWorksView: React.FC<Props> = ({ language, isLoggedIn, onNaviga
         <ArrowLeft size={16} /> {pick(UI.back, language)}
       </button>
 
-      <header className="mb-6 sm:mb-8">
-        <h1 className="text-3xl sm:text-5xl font-black text-[#0A1128] tracking-tighter">{pick(UI.title, language)}</h1>
-        <p className="mt-3 text-slate-500 font-bold text-sm sm:text-lg max-w-2xl">{pick(UI.subtitle, language)}</p>
+      <header className="mb-10 sm:mb-14 text-center rounded-[2.5rem] bg-gradient-to-b from-[#FFF3DC] to-transparent px-4 pt-10 pb-6 sm:pt-14">
+        <h1 className="text-4xl sm:text-6xl font-black text-[#0A1128] tracking-tight">{pick(UI.title, language)}</h1>
+        <p className="mt-4 text-stone-600 font-medium text-base sm:text-xl max-w-2xl mx-auto">{pick(UI.subtitle, language)}</p>
       </header>
 
       {/* Deutscher Kommentar: Erklaerungsvideo ganz oben, laedt erst beim Abspielen (preload none) */}
@@ -421,11 +421,11 @@ export const HowItWorksView: React.FC<Props> = ({ language, isLoggedIn, onNaviga
 
       <section className="mb-10 sm:mb-14">
         <h2 className="text-xl sm:text-3xl font-black text-[#0A1128] tracking-tight mb-5">{pick(UI.stepsTitle, language)}</h2>
-        <ol className="relative space-y-4 sm:space-y-5">
+        <ol className="relative grid md:grid-cols-2 gap-4 sm:gap-6">
           {STEPS.map((s, i) => {
             const Icon = s.icon;
             return (
-              <li key={i} className="bg-white border border-slate-200 rounded-3xl p-5 sm:p-7 flex gap-4 sm:gap-6 shadow-sm">
+              <li key={i} className="bg-white border border-stone-200 rounded-[2rem] p-6 sm:p-8 flex gap-4 sm:gap-6 shadow-[0_2px_14px_rgba(60,40,10,0.06)] hover:shadow-[0_18px_40px_rgba(60,40,10,0.12)] transition-shadow">
                 <div className="shrink-0 flex flex-col items-center">
                   <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-[#FEBA4F] text-[#0A1128] flex items-center justify-center">
                     <Icon size={26} />
@@ -462,12 +462,12 @@ export const HowItWorksView: React.FC<Props> = ({ language, isLoggedIn, onNaviga
               <button
                 key={i}
                 onClick={() => go(f.view, f.needsLogin)}
-                className="group text-left bg-[#0A1128] text-white rounded-3xl p-5 hover:-translate-y-0.5 transition-transform shadow-lg"
+                className="group text-left bg-white border border-stone-200 text-[#0A1128] rounded-[2rem] p-6 hover:-translate-y-1 hover:border-amber-400 hover:shadow-[0_18px_40px_rgba(60,40,10,0.12)] transition-all"
               >
-                <Icon size={26} className="text-[#FEBA4F]" />
+                <span className="inline-flex w-12 h-12 rounded-2xl bg-amber-50 text-amber-700 items-center justify-center"><Icon size={24} /></span>
                 <h3 className="mt-3 font-black text-lg leading-tight">{pick(f.title, language)}</h3>
-                <p className="mt-1.5 text-sm text-slate-300 font-semibold leading-relaxed">{pick(f.text, language)}</p>
-                <span className="mt-4 inline-flex items-center gap-1.5 text-xs font-black uppercase tracking-widest text-[#FEBA4F]">
+                <p className="mt-1.5 text-sm text-stone-600 font-medium leading-relaxed">{pick(f.text, language)}</p>
+                <span className="mt-4 inline-flex items-center gap-1.5 text-xs font-black uppercase tracking-widest text-amber-700">
                   {pick(f.cta, language)} <ArrowRight size={14} className="group-hover:translate-x-1 transition-transform" />
                 </span>
               </button>

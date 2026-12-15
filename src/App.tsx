@@ -28,6 +28,7 @@ import { VerificationBanner } from "@/src/components/layout/VerificationBanner";
 import { StaticTimer } from "@/src/components/ui/StaticTimer";
 import { AuctionCard } from "@/src/components/auction/AuctionCard";
 import { HomeHero } from "@/src/components/auction/HomeHero";
+import { CategoryTiles, EndingSoonRail, HowStrip, SellerBand } from "@/src/components/auction/HomeSections";
 import { HowItWorksView } from "@/src/components/pages/HowItWorksView";
 import { Header } from "@/src/components/layout/Header";
 import { TermsConsentBar } from "@/src/components/layout/TermsConsentBar";
@@ -5729,6 +5730,7 @@ const MainApp: React.FC = () => {
             selectedCategories.length === 0 &&
             !searchQuery &&
             selectedRegions.length === 0 && (
+              <>
               <HomeHero
                 items={auctions}
                 language={language}
@@ -5738,6 +5740,22 @@ const MainApp: React.FC = () => {
                 onBrowse={() => auctionsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}
                 onHowItWorks={() => navigateTo("howItWorks")}
               />
+              <CategoryTiles
+                language={language}
+                t={t}
+                onSelect={(c) => {
+                  setSelectedCategories([c]);
+                  setCurrentPage(1);
+                  setTimeout(() => auctionsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
+                }}
+              />
+              <EndingSoonRail
+                items={auctions}
+                language={language}
+                onSelect={(item) => navigateTo("detail", { selectedItem: item })}
+                onAll={() => navigateTo("lastChance")}
+              />
+              </>
             )}
           <div className="max-w-[1600px] mx-auto px-6 py-12">
             <div
@@ -6025,6 +6043,15 @@ const MainApp: React.FC = () => {
               </div>
             </div>
           </div>
+          {activeView === "grid" &&
+            selectedCategories.length === 0 &&
+            !searchQuery &&
+            selectedRegions.length === 0 && (
+              <>
+                <HowStrip language={language} onMore={() => navigateTo("howItWorks")} />
+                <SellerBand language={language} onCreate={() => navigateTo("createAuction")} />
+              </>
+            )}
         </div>
       );
   }

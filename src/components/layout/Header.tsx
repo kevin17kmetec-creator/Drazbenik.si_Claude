@@ -1,6 +1,6 @@
 import { useServerAdmin } from '../../lib/useServerAdmin';
 import React, { useState, useMemo, useRef, useEffect } from 'react';
-import { PlayCircle, Wallet, Gift, Star, Search, Globe, ChevronDown, User, PlusCircle, Trophy, Eye, CreditCard, Settings, LogOut, ChevronRight, Gavel, MessageSquare, FileText, Menu, X, MapPin, Tag } from 'lucide-react';
+import { PlayCircle, Wallet, Gift, Star, Search, Globe, ChevronDown, User, PlusCircle, Trophy, Eye, CreditCard, Settings, LogOut, ChevronRight, Gavel, MessageSquare, FileText, Menu, X, MapPin, Tag, Lock, ShieldCheck } from 'lucide-react';
 import { ViewState, Region, Category, AuctionItem } from "../../types";
 import { Portal } from '../ui/Portal';
 import { useChat } from "../../context/ChatContext";
@@ -240,10 +240,18 @@ export const Header: React.FC<{
 
 
   return (
-    <header ref={headerRef} className="bg-[#0A1128] text-white shadow-2xl border-b border-white/10 sticky top-0 z-[500]">
+    <header ref={headerRef} className="bg-[#0A1128]/95 backdrop-blur-xl text-white shadow-[0_8px_30px_rgba(10,17,40,0.25)] border-b border-white/10 sticky top-0 z-[500]">
+      {/* Deutscher Kommentar: Schmale Vertrauensleiste (rein visuell) */}
+      <div className="hidden md:block bg-gradient-to-r from-[#FEBA4F] via-[#FFCB73] to-[#FEBA4F] text-[#0A1128]">
+        <div className="max-w-[1600px] mx-auto px-6 h-8 flex items-center justify-center gap-8 text-[11px] font-bold tracking-wide">
+          <span className="flex items-center gap-1.5"><Lock size={12} /> {language === 'EN' ? 'Money held safely until you confirm receipt' : language === 'DE' ? 'Geld sicher verwahrt bis zur Erhaltsbestätigung' : 'Denar varno shranjen do potrditve prejema'}</span>
+          <span className="hidden lg:flex items-center gap-1.5"><ShieldCheck size={12} /> {language === 'EN' ? 'Verified bidders' : language === 'DE' ? 'Geprüfte Bieter' : 'Preverjeni ponudniki'}</span>
+          <span className="hidden lg:flex items-center gap-1.5"><CreditCard size={12} /> {language === 'EN' ? 'Secure payments via Stripe' : language === 'DE' ? 'Sichere Zahlung über Stripe' : 'Varna plačila prek Stripe'}</span>
+        </div>
+      </div>
 
       {/* Haupt-Kopfzeile: Hoehe maximal 56px (h-14) auf Smartphones, h-28 auf Desktop */}
-      <div className="max-w-[1600px] mx-auto px-3 sm:px-6 h-16 md:h-28 flex items-center justify-between gap-2 sm:gap-4">
+      <div className="max-w-[1600px] mx-auto px-3 sm:px-6 h-16 md:h-24 flex items-center justify-between gap-2 sm:gap-4">
         {/* Logo (auf Handys kompakt, auf Desktop gewohnte Groesse) */}
         <div 
           onClick={() => { onHome(); setIsMobileDrawerOpen(false); }} 
@@ -252,7 +260,7 @@ export const Header: React.FC<{
           <img 
             src="https://0iwzttasbg0fikhu.public.blob.vercel-storage.com/drazbeniksi-removebg-preview%281%29.png" 
             alt="Drazbenik.si Logo" 
-            className="h-11 sm:h-12 md:h-36 object-contain group-hover:scale-105 transition-transform" 
+            className="h-11 sm:h-12 md:h-28 object-contain group-hover:scale-105 transition-transform" 
           />
         </div>
 
