@@ -156,6 +156,7 @@ import { CATEGORY_URL_MAP } from "./lib/urlMaps";
 import { collection, onSnapshot, setDoc, doc, getDocs, getDoc, updateDoc, addDoc, deleteDoc, query, where, orderBy, limit } from "firebase/firestore";
 import { db, auth, storage, safeSignOut, cleanupAllListeners, registerSnapshotListener, isRegisteringAuth } from "./lib/firebase";
 import { onAuthStateChanged, updatePassword, signOut } from "firebase/auth";
+import { isDemoMode, enableDemoMode, disableDemoMode, DEMO_AUTH_USER, DEMO_PROFILE } from "./lib/demoMode";
 import { logoutStripeConnect } from "./lib/stripeConnect";
 
 
@@ -2616,6 +2617,15 @@ const MainApp: React.FC = () => {
           }
           setIsAuthLoading(false);
         }));
+      } else if (isDemoMode()) {
+        // Deutscher Kommentar: Demo-Ansicht ohne Backend-Konto, nur lokale Anzeige
+        setUser(DEMO_AUTH_USER);
+        setIsLoggedIn(true);
+        setIsVerified(true);
+        setUserType("individual");
+        setHasAcceptedTerms(true);
+        setUserData((prev: any) => ({ ...prev, ...DEMO_PROFILE }));
+        setIsAuthLoading(false);
       } else {
         setUser(null);
         setIsLoggedIn(false);
@@ -3716,6 +3726,8 @@ const MainApp: React.FC = () => {
   };
 
   const handleLogout = useCallback(async () => {
+    const wasDemo = isDemoMode();
+    disableDemoMode();
     // Clear state immediately for better UX
     setIsLoggedIn(false);
     setUser(null);
@@ -3738,6 +3750,7 @@ const MainApp: React.FC = () => {
     } catch (err) {
       console.error("Error signing out:", err);
     }
+    if (wasDemo) window.location.assign("/");
   }, [t]);
 
   const handleStripeVerified = useCallback(async () => {
@@ -6674,6 +6687,7 @@ const MainApp: React.FC = () => {
         )}
         <Header
           onHowItWorks={() => navigateTo("howItWorks")}
+          onDemoLogin={() => { enableDemoMode(); window.location.assign("/"); }}
           onHome={() => {
             setCategoryFilters({ delivery_options: [], conditions: [], specifications: {} });
             navigateTo("grid", {
@@ -6769,6 +6783,9 @@ const MainApp: React.FC = () => {
           }
           userData={userData}
         />
+        {isDemoMode() && isLoggedIn && (
+          <div className="fixed bottom-4 left-4 z-[900] rounded-full bg-[#0A1128] text-[#FEBA4F] border border-[#FEBA4F]/50 px-4 py-2 text-[11px] font-black uppercase tracking-widest shadow-xl pointer-events-none">Demo način (brez povezave z bazo)</div>
+        )}
         <main className="flex-1 flex flex-col">{content}</main>
         {/* Deutscher Kommentar: Zustimmungsleiste am unteren Rand, solange die aktuellen Bedingungen nicht bestaetigt sind */}
         <TermsConsentBar

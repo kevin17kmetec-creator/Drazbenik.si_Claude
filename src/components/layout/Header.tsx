@@ -23,6 +23,7 @@ export const Header: React.FC<{
   onCategorySelect: (cat: Category | null) => void;
   onLastChance: () => void;
   onHowItWorks?: () => void;
+  onDemoLogin?: () => void;
   onLogin: () => void;
   onRegister?: () => void;
   onLogout: () => void;
@@ -57,7 +58,7 @@ export const Header: React.FC<{
   userEmail?: string;
   userProfilePicture?: string;
   userData?: any;
-}> = ({ isTermsBarReady = false, notifications = [], onMarkNotificationRead, onSelectNotification, onHome, onSearch, onRegionSelect, onRegionsChange, selectedRegions = [], onCategorySelect, onLastChance, onHowItWorks, onLogin, onRegister, onLogout, onSettings, onSubscriptions, onCreateAuction, onMyWinnings, onMyBids, onMySold, onMyUnsold, onMyReviews, onWatchlist, onMessages, onAcceptTerms, activeView, selectedRegion, selectedCategory, isLoggedIn, isAuthLoading, isVerified, language, onLanguageChange, t, auctions, newWinningsCount, unsoldBadgeCount = 0, soldBadgeCount = 0, userEmail, userProfilePicture, userData, onAdminAccounting }) => {
+}> = ({ isTermsBarReady = false, notifications = [], onMarkNotificationRead, onSelectNotification, onHome, onSearch, onRegionSelect, onRegionsChange, selectedRegions = [], onCategorySelect, onLastChance, onHowItWorks, onDemoLogin, onLogin, onRegister, onLogout, onSettings, onSubscriptions, onCreateAuction, onMyWinnings, onMyBids, onMySold, onMyUnsold, onMyReviews, onWatchlist, onMessages, onAcceptTerms, activeView, selectedRegion, selectedCategory, isLoggedIn, isAuthLoading, isVerified, language, onLanguageChange, t, auctions, newWinningsCount, unsoldBadgeCount = 0, soldBadgeCount = 0, userEmail, userProfilePicture, userData, onAdminAccounting }) => {
   const serverAdmin = useServerAdmin(userData?.id);
   const { unreadMessageCount } = useChat();
   // Deutscher Kommentar: Auszahlbarer Betrag fuer Verkaeufer mit eingerichtetem Auszahlungskonto
@@ -511,6 +512,9 @@ export const Header: React.FC<{
               >
                 Registracija
               </button>
+              {onDemoLogin && (
+                <button onClick={onDemoLogin} className="px-4 py-2.5 rounded-xl border border-dashed border-white/40 text-white/80 font-black text-xs uppercase tracking-wider hover:bg-white/10 transition-colors min-h-[40px] whitespace-nowrap">Demo</button>
+              )}
               <button onClick={onLogin} className="bg-[#FEBA4F] text-[#0A1128] px-5 xl:px-7 py-2.5 rounded-xl font-black text-xs uppercase tracking-wider hover:bg-white transition-all shadow-xl min-h-[40px] whitespace-nowrap flex items-center justify-center">{t('login')}</button>
             </div>
           )}
@@ -846,6 +850,9 @@ export const Header: React.FC<{
                 >
                   Registracija
                 </button>
+                {onDemoLogin && (
+                  <button onClick={onDemoLogin} className="w-full border border-dashed border-white/40 text-white/80 py-2.5 rounded-xl font-black text-xs uppercase tracking-wider min-h-[40px]">Demo</button>
+                )}
               </div>
             )}
 
