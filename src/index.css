@@ -77,14 +77,3 @@
     border-radius: 1.5rem !important;
   }
 }
-
-/* Deutscher Kommentar: Neue helle Optik - Einblend-Animation (rein visuell) */
-@keyframes reveal-up { from { opacity: 0; transform: translateY(18px); } to { opacity: 1; transform: translateY(0); } }
-.reveal-up { animation: reveal-up 0.7s cubic-bezier(0.22, 1, 0.36, 1) both; }
-::selection { background: #FEBA4F; color: #0A1128; }
-:focus-visible { outline: 2px solid #FEBA4F; outline-offset: 2px; }
-html { scroll-behavior: smooth; }
-@media (prefers-reduced-motion: reduce) {
-  .reveal-up { animation: none; }
-  html { scroll-behavior: auto; }
-}

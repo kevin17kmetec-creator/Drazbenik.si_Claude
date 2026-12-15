@@ -77,3 +77,27 @@
     border-radius: 1.5rem !important;
   }
 }
+
+/* Deutscher Kommentar: Neue helle Optik - Einblend-Animation (rein visuell) */
+@keyframes reveal-up { from { opacity: 0; transform: translateY(18px); } to { opacity: 1; transform: translateY(0); } }
+.reveal-up { animation: reveal-up 0.7s cubic-bezier(0.22, 1, 0.36, 1) both; }
+::selection { background: #FEBA4F; color: #0A1128; }
+:focus-visible { outline: 2px solid #FEBA4F; outline-offset: 2px; }
+html { scroll-behavior: smooth; }
+@media (prefers-reduced-motion: reduce) {
+  .reveal-up { animation: none; }
+  html { scroll-behavior: auto; }
+}
+
+/* Deutscher Kommentar: Warmer Seitenhintergrund mit sanften Farbverlaeufen statt flaechigem Weiss/Grau (rein visuell) */
+.warm-bg {
+  background-color: #FAF7F2;
+  background-image:
+    radial-gradient(900px 600px at 100% 0%, rgba(254, 186, 79, 0.32), transparent 65%),
+    radial-gradient(800px 600px at 0% 45%, rgba(254, 186, 79, 0.2), transparent 65%),
+    radial-gradient(900px 700px at 100% 85%, rgba(10, 17, 40, 0.05), transparent 65%);
+  background-repeat: no-repeat;
+}
+@media (min-width: 1024px) {
+  .warm-bg { background-attachment: fixed; }
+}

@@ -6584,7 +6584,7 @@ const MainApp: React.FC = () => {
 
   return (
     <ChatProvider userId={userData?.id || ""} auctions={auctions} appWakeupTrigger={appWakeupTrigger}>
-      <div className="min-h-screen flex flex-col bg-[#f3f4f6] font-sans selection:bg-[#FEBA4F] selection:text-[#0A1128] overflow-x-hidden">
+      <div className="min-h-screen flex flex-col warm-bg font-sans selection:bg-[#FEBA4F] selection:text-[#0A1128] overflow-x-hidden">
         <DialogHost />
         <Toaster
           position="top-center"
